@@ -7,6 +7,16 @@ semver: MAJOR = breaking seam change · MINOR = new capability · PATCH = fix.
 
 **Added:**
 
+- **`CLAUDE_FABLE_5_2`**: `claude-fable-5-2` on `ANTHROPIC`, released 2026-11-09 as
+  Fable 5.1's successor. $8/$40 per MTok (cache read $0.20, cache write $10 for
+  5 minutes and $16 for 1 hour, batch $4/$20), 1M context, 128K output
+  (`max_output_tokens=128_000`), adaptive thinking always on, 30-day retention
+  required. Same quirks as 5.1: no custom temperature, thinking shares the output
+  budget; forced `tool_choice` (`any`/`tool`) returns 400. `weights="claude-fable-5-2"`.
+  Facts read from Anthropic's pricing and model pages on 2026-11-30.
+- **`BEDROCK_CLAUDE_FABLE_5_2`**: `global.anthropic.claude-fable-5-2`, the Bedrock twin,
+  with the id Anthropic's model page lists (a global profile, where the earlier
+  Fable twins use `us.` profiles). Price UNTRACKED like the other Bedrock Fable rows.
 - Judge backend evaluation accepts `split_strategy="grouped"` with a
   configurable `group_key` row field, or `split_strategy="time_ordered"`
   with a configurable `time_key`. Group splits keep groups intact; the
