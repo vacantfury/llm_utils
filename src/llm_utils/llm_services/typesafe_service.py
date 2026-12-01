@@ -211,6 +211,24 @@ def _parse_answer(name: str, raw: Mapping[str, Any]) -> Answer:
     raise ValueError(f"answer {name!r}: unknown type {kind!r}")
 
 
+_ANSWER_TYPES = {"noul": NoulAnswer, "choice": ChoiceAnswer, "score": ScoreAnswer}
+
+
+def _check_answers(questions: Mapping[str, dict], answers: Mapping[str, Answer]) -> None:
+    """Refuse a reply that does not answer exactly the questions asked, each
+    with its question's answer type (the call's usage is already recorded)."""
+    missing = [name for name in questions if name not in answers]
+    extra = [name for name in answers if name not in questions]
+    if missing or extra:
+        raise ValueError(f"the answers do not match the questions asked "
+                         f"(missing {missing}, unexpected {extra})")
+    for name, q in questions.items():
+        kind = q.get("type")
+        if not isinstance(answers[name], _ANSWER_TYPES[kind]):
+            raise ValueError(f"answer {name!r}: a {type(answers[name]).__name__} "
+                             f"for a {kind} question")
+
+
 class TypeSafeHTTPError(RuntimeError):
     """A non-success answer from the TypeSafe API after retries."""
 
@@ -255,7 +273,12 @@ class TypeSafeService(BaseLLMService):
         self.base_url = (kwargs.get("base_url") or route.base_url).rstrip("/")
         self.call_timeout: float = kwargs.get("call_timeout", 30.0)
         # Set only when the account has a written zero-retention agreement.
-        self.zero_retention: bool = bool(kwargs.get("zero_retention", False))
+        # Only a real True enables it: a text or number setting ("false",
+        # "0", 1) is refused here, before any client is built.
+        zero_retention = kwargs.get("zero_retention", False)
+        if not isinstance(zero_retention, bool):
+            raise ValueError(f"zero_retention must be True or False, got {zero_retention!r}")
+        self.zero_retention: bool = zero_retention is True
         self._client = httpx2.Client(timeout=self.call_timeout, follow_redirects=False)
 
     def close(self) -> None:
@@ -319,6 +342,7 @@ class TypeSafeService(BaseLLMService):
             cost = (in_tok * self.model.input_price + out_tok * self.model.output_price) / 1_000_000
         self._record_usage(in_tok, out_tok, cost, is_test)
         answers = {name: _parse_answer(name, raw) for name, raw in payload["answers"].items()}
+        _check_answers(questions, answers)
         return Evaluation(str(payload.get("model", self.model.model_id)), answers,
                           in_tok, out_tok, cost, time.monotonic() - started)
 

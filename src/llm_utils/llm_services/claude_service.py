@@ -19,11 +19,12 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from anthropic import Anthropic
 
 from ..base_llm_service import (
-    BaseLLMService, make_mechanism_error, text_or_empty_output,
+    BaseLLMService, make_mechanism_error, redact_secrets, require_row_provider,
+    require_unique_ids, text_or_empty_output,
 )
 from ..claude_api_policy import require_claude_api_allowed
 from ..usage_callback import STATUS_TIMEOUT
-from ..llm_model import LLMModel, ModelQuirk
+from ..llm_model import LLMModel, ModelQuirk, Provider
 from ..media_utils import encode_image_to_b64
 from .ordered_parts import OrderedParts, image_path_or_object, is_text, tuple_view
 from .._logging import get_logger
@@ -59,7 +60,13 @@ def _text_or_empty(message) -> str:
 class ClaudeService(BaseLLMService):
     """Service for Anthropic Claude models."""
 
+    PROVIDER = Provider.ANTHROPIC   # the rows this endpoint serves
+    # chat goes straight to the realtime API (it overrides the base chat,
+    # which funnels through batch_chat), so it is admitted on its own.
+    _SPEND_GUARDED = BaseLLMService._SPEND_GUARDED + ("chat",)
+
     def __init__(self, model: LLMModel, **kwargs):
+        require_row_provider(self, model)   # the row must name this endpoint
         require_claude_api_allowed(model)   # paid Claude API is opt-in per process
         super().__init__(
             max_concurrency=kwargs.pop("max_concurrency", 20),
@@ -79,10 +86,6 @@ class ClaudeService(BaseLLMService):
         # Extra request params merged verbatim into every API call
         # (parity with the OpenAI family's api_params seam).
         self.api_params: Dict[str, Any] = kwargs.get("api_params") or {}
-        # Batch ids whose usage this process has already recorded — guards
-        # harvest_batch_chat against double-billing the ledger when the same
-        # id is harvested twice in one process.
-        self._usage_recorded_batches: set = set()
 
         if self.api_key:
             self.client = Anthropic(api_key=self.api_key)
@@ -237,16 +240,12 @@ class ClaudeService(BaseLLMService):
             self._record_failure(e, is_test=is_test)
             self._raise_if_account_fatal(e)
             self._check_fatal_error(e, self.model.model_id)
-            logger.error(f"Claude API error: {e}")
-            return make_mechanism_error(str(e))
+            logger.error(f"Claude API error: {redact_secrets(e)}")
+            return make_mechanism_error(redact_secrets(e))
         if hasattr(msg, "usage") and msg.usage:
             in_tok = msg.usage.input_tokens or 0
             out_tok = msg.usage.output_tokens or 0
-            cost = (
-                in_tok * self.model.input_price
-                + out_tok * self.model.output_price
-            ) / 1_000_000
-            self._record_usage(in_tok, out_tok, cost, is_test)
+            self._record_usage(in_tok, out_tok, self._call_cost(in_tok, out_tok), is_test)
         return _text_or_empty(msg)
 
     # ------------------------------------------------------------------
@@ -286,6 +285,7 @@ class ClaudeService(BaseLLMService):
         elapsed = 0
         while batch.processing_status != "ended":
             if elapsed >= self.batch_timeout:
+                self._hold_running_batch(batch.id)
                 raise TimeoutError(
                     f"Claude batch {batch.id} not done after "
                     f"{self.batch_timeout}s — it keeps running server-side; "
@@ -325,11 +325,12 @@ class ClaudeService(BaseLLMService):
                 if record_usage and hasattr(msg, "usage") and msg.usage:
                     in_tok = msg.usage.input_tokens or 0
                     out_tok = msg.usage.output_tokens or 0
-                    # Batches API bills at half the realtime list price.
-                    cost = (
-                        in_tok * self.model.input_price
-                        + out_tok * self.model.output_price
-                    ) / 1_000_000 * self.BATCH_COST_DISCOUNT
+                    # Batches API bills at half the realtime list price,
+                    # priced as the model the item ran (not this harvester's row).
+                    cost = self._call_cost(
+                        in_tok, out_tok,
+                        self._priced_model(getattr(msg, "model", None)),
+                        self.BATCH_COST_DISCOUNT)
                     self._record_usage(in_tok, out_tok, cost, is_test)
                 results[cid] = text
             else:
@@ -344,8 +345,7 @@ class ClaudeService(BaseLLMService):
                         is_test=is_test)
                 results[cid] = make_mechanism_error(
                     f"batch result type={result.type}"
-                    + (f": {detail}" if detail else ""))
-        self._usage_recorded_batches.add(batch.id)
+                    + (f": {redact_secrets(detail)}" if detail else ""))
         return results
 
     # ------------------------------------------------------------------
@@ -384,6 +384,7 @@ class ClaudeService(BaseLLMService):
         temperature = kwargs.get("temperature", self.temperature)
         max_tokens = kwargs.get("max_tokens", self.max_tokens)
         extra = kwargs.get("api_params")
+        require_unique_ids(conversations)
 
         # Per-item formatting guard: one unreadable image path must fail that
         # item, not the whole call (and it fails before any spend).
@@ -401,7 +402,8 @@ class ClaudeService(BaseLLMService):
             batch = self._submit_batch(
                 prepared, system_message, temperature, max_tokens, extra)
             batch = self._poll_until_done(batch)
-            results_map = self._collect_results(batch, is_test)
+            results_map = self._collect_results(
+                batch, is_test, record_usage=self._claim_batch_record(batch.id))
             for cid, _ in prepared:
                 if cid not in results_map:
                     self._record_failure("batch_missing", is_test=is_test)
@@ -465,11 +467,7 @@ class ClaudeService(BaseLLMService):
         if hasattr(response, "usage") and response.usage:
             in_tok = response.usage.input_tokens or 0
             out_tok = response.usage.output_tokens or 0
-            cost = (
-                in_tok * self.model.input_price
-                + out_tok * self.model.output_price
-            ) / 1_000_000
-            self._record_usage(in_tok, out_tok, cost, is_test)
+            self._record_usage(in_tok, out_tok, self._call_cost(in_tok, out_tok), is_test)
         return response.parsed_output
 
     # ------------------------------------------------------------------
@@ -517,7 +515,8 @@ class ClaudeService(BaseLLMService):
         PROVIDER order (only the batch id is known here, so input order cannot
         be reconstructed — match by your own ids). Usage/cost is recorded for
         succeeded entries the FIRST time this process harvests a given batch
-        id; repeat harvests of the same id return results without re-recording.
+        id (from any instance or thread); repeat harvests of the same id return
+        results without re-recording.
         (A harvest from a *different* process records again — persist ledger
         state accordingly.)"""
         batch = self._retry_rate_limit_sync(
@@ -526,7 +525,11 @@ class ClaudeService(BaseLLMService):
         )
         if batch.processing_status != "ended":
             return None
-        results_map = self._collect_results(
-            batch, is_test,
-            record_usage=batch_id not in self._usage_recorded_batches)
+        record = self._claim_batch_record(batch_id)
+        try:
+            results_map = self._collect_results(batch, is_test, record_usage=record)
+        except BaseException:
+            if record:
+                self._release_batch_record(batch_id)
+            raise
         return list(results_map.items())

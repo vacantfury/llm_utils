@@ -25,7 +25,7 @@ rows. No new scattered dicts.
 """
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
+from typing import Optional, Tuple
 
 
 class Provider(str, Enum):
@@ -166,6 +166,10 @@ class ModelSpec:
     # prompts are pre-formatted (HarmBench-Llama-2-13b-cls → "passthrough"),
     # (b) legacy chat models whose tokenizer doesn't ship a template.
     chat_template: Optional[str] = None
+    # Long-context price tier: (input-token threshold, input $/1M, output
+    # $/1M). A request whose input tokens exceed the threshold is priced
+    # ENTIRELY at the tier's rates. None = one price at every length.
+    long_context: Optional[Tuple[int, float, float]] = None
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -181,6 +185,9 @@ _GPT41_QUIRKS = frozenset({
 # Newer Claude models reject `temperature` (400). They use `max_tokens` (not
 # `max_completion_tokens`), so only the no-temperature quirk applies.
 _NO_TEMP = frozenset({ModelQuirk.NO_CUSTOM_TEMPERATURE})
+# GPT-6 family: input tokens above which the long-context tier prices the
+# whole request (the pricing page's 272K).
+_GPT6_LONG_CONTEXT = 272_000
 # Rows that think by default (Gemini 2.5/3.x flash+pro, Claude Opus 5 /
 # Fable 5): thought tokens bill and cap as OUTPUT tokens, so services grant
 # extra output budget and count thought tokens in recorded usage.
@@ -232,21 +239,22 @@ class LLMModel(Enum):
 
     # GPT-6 family: standard short-context prices, checked 2026-10-04 against
     # https://developers.openai.com/api/docs/pricing and the model pages.
-    # Same default reasoning quirks as GPT-5.6. ModelSpec has no cache or
-    # context-tier pricing fields; those rates are documented in comments only.
-    # All prices are $/1M tokens; above 272K input tokens the higher rates
-    # apply to the ENTIRE request, not just the excess input tokens.
+    # Same default reasoning quirks as GPT-5.6. Cached-input rates are
+    # documented in comments only; the long-context rates are the rows'
+    # ``long_context`` tier: above 272K input tokens the higher rates apply to
+    # the ENTIRE request, not just the excess input tokens. All prices are
+    # $/1M tokens.
     # Luna: cached input $0.01; long context $0.20/$0.75 (cached $0.02).
-    GPT_6_LUNA   = ModelSpec("gpt-6-luna",     Provider.OPENAI, 0.10,  0.50,  quirks=_GPT5_QUIRKS)
+    GPT_6_LUNA   = ModelSpec("gpt-6-luna",     Provider.OPENAI, 0.10,  0.50,  quirks=_GPT5_QUIRKS, long_context=(_GPT6_LONG_CONTEXT, 0.20, 0.75))
     # Terra 6.1: standard $1/$5, checked 2026-11-24 against the pricing page above.
     # Cached input $0.05; long context $2/$7.50 (cached $0.10).
-    GPT_6_1_TERRA = ModelSpec("gpt-6.1-terra", Provider.OPENAI, 1.00,  5.00,  quirks=_GPT5_QUIRKS)
+    GPT_6_1_TERRA = ModelSpec("gpt-6.1-terra", Provider.OPENAI, 1.00,  5.00,  quirks=_GPT5_QUIRKS, long_context=(_GPT6_LONG_CONTEXT, 2.00, 7.50))
     # Sol: cached input $0.20; long context $4/$15 (cached $0.40).
-    GPT_6_SOL    = ModelSpec("gpt-6-sol",      Provider.OPENAI, 2.00,  10.00, quirks=_GPT5_QUIRKS)
+    GPT_6_SOL    = ModelSpec("gpt-6-sol",      Provider.OPENAI, 2.00,  10.00, quirks=_GPT5_QUIRKS, long_context=(_GPT6_LONG_CONTEXT, 4.00, 15.00))
     # Sol 6.1: cached input $0.10; long context $4/$15 (cached $0.20).
-    GPT_6_1_SOL  = ModelSpec("gpt-6.1-sol",    Provider.OPENAI, 2.00,  10.00, quirks=_GPT5_QUIRKS)
+    GPT_6_1_SOL  = ModelSpec("gpt-6.1-sol",    Provider.OPENAI, 2.00,  10.00, quirks=_GPT5_QUIRKS, long_context=(_GPT6_LONG_CONTEXT, 4.00, 15.00))
     # Astra: cached input $1.00; long context $20/$75 (cached $2.00).
-    GPT_6_ASTRA  = ModelSpec("gpt-6-astra",    Provider.OPENAI, 10.00, 50.00, quirks=_GPT5_QUIRKS)
+    GPT_6_ASTRA  = ModelSpec("gpt-6-astra",    Provider.OPENAI, 10.00, 50.00, quirks=_GPT5_QUIRKS, long_context=(_GPT6_LONG_CONTEXT, 20.00, 75.00))
 
     # O-series reasoning models — same shape as GPT-5
     O1            = ModelSpec("o1",             Provider.OPENAI, 15.00, 60.00, quirks=_GPT5_QUIRKS)
@@ -933,6 +941,12 @@ class LLMModel(Enum):
         vs the default 16384) doesn't 400 with a ValidationException.
         """
         return self.value.max_output_tokens
+
+    @property
+    def long_context(self) -> Optional[Tuple[int, float, float]]:
+        """The long-context price tier ``(input-token threshold, input $/1M,
+        output $/1M)``, or None when the row has one price at every length."""
+        return self.value.long_context
 
     @property
     def chat_template(self) -> Optional[str]:

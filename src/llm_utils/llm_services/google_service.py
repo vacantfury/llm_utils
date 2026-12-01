@@ -23,7 +23,8 @@ except ImportError:  # pragma: no cover
 import google.genai as genai
 
 from ..base_llm_service import (
-    BaseLLMService, make_mechanism_error, text_or_empty_output,
+    BaseLLMService, make_mechanism_error, redact_secrets, require_unique_ids,
+    text_or_empty_output,
 )
 from ..usage_callback import STATUS_TIMEOUT
 from ..llm_model import LLMModel, ModelQuirk
@@ -71,6 +72,10 @@ def _google_empty_reason(resp) -> Any:
 class GoogleService(BaseLLMService):
     """Service for Google Gemini models."""
 
+    # chat goes straight to the realtime API (it overrides the base chat,
+    # which funnels through batch_chat), so it is admitted on its own.
+    _SPEND_GUARDED = BaseLLMService._SPEND_GUARDED + ("chat",)
+
     def __init__(self, model: LLMModel, **kwargs):
         super().__init__(
             max_concurrency=kwargs.pop("max_concurrency", 20),
@@ -99,10 +104,6 @@ class GoogleService(BaseLLMService):
         self.api_params: Dict[str, Any] = kwargs.get("api_params") or {}
 
         self.client = genai.Client(api_key=self.api_key)
-        # Batch names whose outcome rows this process has already recorded —
-        # guards harvest_batch_chat against recording the same job twice
-        # (same guard as ClaudeService).
-        self._usage_recorded_batches: set = set()
         logger.info(f"Initialized Google service with {model.model_id}")
 
     def _supports_native_batch(self) -> bool:
@@ -217,15 +218,11 @@ class GoogleService(BaseLLMService):
             self._record_failure(e, is_test=is_test)
             self._raise_if_account_fatal(e)
             self._check_fatal_error(e, self.model.model_id)
-            logger.error(f"Google API error: {e}")
-            return make_mechanism_error(str(e))
+            logger.error(f"Google API error: {redact_secrets(e)}")
+            return make_mechanism_error(redact_secrets(e))
         if hasattr(resp, "usage_metadata") and resp.usage_metadata:
             in_tok, out_tok = _usage_tokens(resp.usage_metadata)
-            cost = (
-                in_tok * self.model.input_price
-                + out_tok * self.model.output_price
-            ) / 1_000_000
-            self._record_usage(in_tok, out_tok, cost, is_test)
+            self._record_usage(in_tok, out_tok, self._call_cost(in_tok, out_tok), is_test)
         return text_or_empty_output(
             resp.text, _google_empty_reason(resp), "[Empty response]",
             legacy_blank_only=True)
@@ -288,6 +285,7 @@ class GoogleService(BaseLLMService):
         elapsed = 0
         while self._job_state(batch_job) not in _TERMINAL_STATES:
             if elapsed >= self.batch_timeout:
+                self._hold_running_batch(batch_job.name)
                 raise TimeoutError(
                     f"Google batch {batch_job.name} not done after "
                     f"{self.batch_timeout}s — it keeps running server-side; "
@@ -347,6 +345,7 @@ class GoogleService(BaseLLMService):
                 f"Google batch returned {len(inlined)} responses for "
                 f"{len(item_ids)} requests — extra responses ignored")
 
+        priced = self._priced_model(getattr(batch_job, "model", None))
         results: List[Tuple[str, str]] = []
         for item_id, inline_resp in zip_longest(
             item_ids, inlined[:len(item_ids)]
@@ -369,11 +368,10 @@ class GoogleService(BaseLLMService):
 
                 if hasattr(resp, "usage_metadata") and resp.usage_metadata:
                     in_tok, out_tok = _usage_tokens(resp.usage_metadata)
-                    # Batch mode bills at half the realtime list price.
-                    cost = (
-                        in_tok * self.model.input_price
-                        + out_tok * self.model.output_price
-                    ) / 1_000_000 * self.BATCH_COST_DISCOUNT
+                    # Batch mode bills at half the realtime list price, priced
+                    # as the model the job ran (not this harvester's row).
+                    cost = self._call_cost(
+                        in_tok, out_tok, priced, self.BATCH_COST_DISCOUNT)
                     if record_usage:
                         self._record_usage(in_tok, out_tok, cost, is_test)
             else:
@@ -385,10 +383,9 @@ class GoogleService(BaseLLMService):
                     self._record_failure("batch_item_error", is_test=is_test)
                 text = make_mechanism_error(
                     "no response in batch result"
-                    + (f": {detail}" if detail else ""))
+                    + (f": {redact_secrets(detail)}" if detail else ""))
 
             results.append((item_id, text))
-        self._usage_recorded_batches.add(batch_job.name)
         return results
 
     # ------------------------------------------------------------------
@@ -425,6 +422,7 @@ class GoogleService(BaseLLMService):
     ) -> List[Tuple[str, str]]:
         temperature = kwargs.get("temperature", self.temperature)
         max_tokens = kwargs.get("max_tokens", self.max_tokens)
+        require_unique_ids(conversations)
 
         # Per-item formatting guard: one unreadable image path must fail that
         # item, not the whole call (and it fails before any spend).
@@ -445,7 +443,8 @@ class GoogleService(BaseLLMService):
             batch_job = self._submit_batch(inline_reqs)
             batch_job = self._poll_until_done(batch_job)
             results_map = dict(self._collect_results(
-                batch_job, [cid for cid, _ in prepared], is_test))
+                batch_job, [cid for cid, _ in prepared], is_test,
+                record_usage=self._claim_batch_record(batch_job.name)))
         elif prepared:
             logger.info(
                 f"Sending {len(prepared)} realtime requests "
@@ -523,9 +522,13 @@ class GoogleService(BaseLLMService):
         strings; usage/cost is recorded at batch price for succeeded entries
         and one failed-call row per failed or never-answered request, the
         FIRST time this process harvests a given job (a harvest from a
-        different process records again). A failed or expired job with no
-        responses records one row per submitted request when the job object
-        reports the count, else ONE row for the whole job."""
+        different process records again). When the job object reports how
+        many requests it was submitted with and some responses came back, the
+        list has that many entries, the never-answered ones (taken to be the
+        tail, as in ``batch_chat``) as mechanism errors. A failed or expired
+        job with no responses returns [] and records one row per submitted
+        request when the job object reports the count, else ONE row for the
+        whole job."""
         batch_job = self._retry_rate_limit_sync(
             lambda: self.client.batches.get(name=batch_id),
             label=f"Google batches.get ({batch_id})",
@@ -534,18 +537,25 @@ class GoogleService(BaseLLMService):
             return None
         dest = getattr(batch_job, "dest", None)
         inlined = (getattr(dest, "inlined_responses", None) or []) if dest else []
-        item_ids = [str(i) for i in range(len(inlined))]
-        record = batch_id not in self._usage_recorded_batches
-        results = self._collect_results(
-            batch_job, item_ids, is_test, record_usage=record)
+        # Submitted count from the job object: when some responses came
+        # back, never-answered requests get an entry (and a failed-call row)
+        # of their own. A job with no responses returns [].
+        expected = self._request_count(batch_job)
+        item_ids = ([str(i) for i in range(max(len(inlined), expected or 0))]
+                    if inlined else [])
+        record = self._claim_batch_record(batch_id)
+        try:
+            results = self._collect_results(
+                batch_job, item_ids, is_test, record_usage=record)
+        except BaseException:
+            if record:
+                self._release_batch_record(batch_id)
+            raise
         state = self._job_state(batch_job)
-        if record and state != "JOB_STATE_SUCCEEDED":
-            # Requests that never got a response line: the count comes from
-            # the job object; when it reports none, one row for the job.
-            expected = self._request_count(batch_job)
-            unanswered = (max(0, expected - len(inlined)) if expected is not None
-                          else (0 if inlined else 1))
-            for _ in range(unanswered):
+        if record and state != "JOB_STATE_SUCCEEDED" and not inlined:
+            # No responses: one row per submitted request when the job
+            # reports the count, else one row for the whole job.
+            for _ in range(expected if expected is not None else 1):
                 self._record_failure(
                     self._state_class(state),
                     status=STATUS_TIMEOUT if state == "JOB_STATE_EXPIRED" else None,

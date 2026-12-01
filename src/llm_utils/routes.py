@@ -20,7 +20,9 @@ Two questions, answered from this package's own facts only:
   could build and call the route now. The default check reads configuration
   only (key variables, the Claude API opt-in, installed extras, a registered
   SLURM endpoint manager); ``probe=True`` adds one unbilled request per API
-  route (a model listing or an identity call).
+  route (a model listing or an identity call). A Bedrock route with no
+  credential configuration is still probed when asked, since an instance
+  role is found only by the identity call.
 
 Transport facts only. Which route a payload SHOULD take, and which machine
 holds which credentials, are consumer and device-layer decisions made on top
@@ -267,7 +269,11 @@ def route_status(model: ModelRef, *, probe: bool = False,
                 f"or use route_statuses({model!r})")
         model = LLMModel.from_string(model)
     ok, reason = _config_status(model)
-    if not ok or not probe:
+    # Bedrock with no credential configuration may still have an instance
+    # role, which only the identity probe can find.
+    role_probe = (probe and not ok and model.provider is Provider.BEDROCK
+                  and importlib.util.find_spec("boto3") is not None)
+    if (not ok and not role_probe) or not probe:
         return RouteStatus(model, ok, reason)
     t = config.get("routes.probe_timeout_s") if timeout is None else timeout
     result = _probe(model, t)

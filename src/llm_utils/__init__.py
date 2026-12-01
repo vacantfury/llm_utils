@@ -30,6 +30,9 @@ from .base_llm_service import (
     EmptyOutput,
     is_empty_output,
     empty_output_reason,
+    TruncatedOutput,
+    is_truncated_output,
+    truncation_reason,
 )
 from .llm_service_factory import LLMServiceFactory
 from .claude_api_policy import (
@@ -150,6 +153,9 @@ __all__ = [
     'EmptyOutput',
     'is_empty_output',
     'empty_output_reason',
+    'TruncatedOutput',
+    'is_truncated_output',
+    'truncation_reason',
 
     # Exceptions
     'FatalModelError',

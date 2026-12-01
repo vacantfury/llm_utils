@@ -149,24 +149,34 @@ def _prob(name: str, value: Any) -> float:
         p = float(value)
     except (TypeError, ValueError):
         raise ValueError(f"question {name!r}: {value!r} is not a probability") from None
-    if math.isnan(p):
-        raise ValueError(f"question {name!r}: probability is NaN")
+    if not math.isfinite(p):
+        raise ValueError(f"question {name!r}: probability {p} is not finite")
     return min(1.0, max(0.0, p))
 
 
 def _distribution(name: str, value: Any, keys: Tuple[str, ...],
                   aliases: Mapping[str, str]) -> Dict[str, float]:
-    """Clamp and renormalize one per-option (or per-level) distribution."""
+    """Clamp and renormalize one per-option (or per-level) distribution.
+    An option (or level) the reply leaves out reads as zero only when the
+    given probabilities already account for the whole distribution (they sum
+    to 1 or more); otherwise the missing mass is unknown and the reply is
+    refused, rather than renormalized into confidence it never stated."""
     if not isinstance(value, Mapping):
         raise ValueError(f"question {name!r}: expected an object of probabilities")
     raw: Dict[str, float] = {k: 0.0 for k in keys}
+    given = set()
     for key, p in value.items():
         # The keys the prompt asks for win; an alias (a level's text) only
         # maps a key that is not one, so digit-string levels never shift.
         k = str(key) if str(key) in raw else aliases.get(str(key), str(key))
         if k in raw:
             raw[k] = _prob(name, p)
+            given.add(k)
     total = sum(raw.values())
+    missing = [k for k in keys if k not in given]
+    if missing and total < 1.0 - 1e-6:
+        raise ValueError(f"question {name!r}: no probability for {missing} and the "
+                         f"given ones sum to {total:g}, not 1")
     if total <= 0.0:
         raise ValueError(f"question {name!r}: all probabilities are zero")
     return {k: p / total for k, p in raw.items()}

@@ -16,7 +16,9 @@ with a zero-data-retention routing policy enabled on the account it is the
 US-jurisdiction route to Chinese open-weight models. Requests to the three
 mainland endpoints are refused unless the process opts in
 (``llm_utils.prc_endpoint_policy``); balance lookups carry no content and stay
-allowed.
+allowed. Each class names the provider its endpoint serves (``PROVIDER``):
+it accepts only that provider's registry rows, and the mainland check reads
+the class's endpoint as well as the row.
 """
 import os
 
@@ -26,6 +28,7 @@ from ..account_status import AccountStatus
 from ..constants import (
     DEEPSEEK_API_URL, MOONSHOT_API_URL, OPENROUTER_API_URL, XAI_API_URL, ZAI_API_URL,
 )
+from ..llm_model import Provider
 from .openai_service import OpenAIService
 
 # Fail-safe default for the one-shot balance GETs below; callers needing a
@@ -49,6 +52,7 @@ class DeepSeekService(OpenAIService):
     API_KEY_ENV = "DEEPSEEK_API_KEY"
     BASE_URL = DEEPSEEK_API_URL
     SERVICE_NAME = "DeepSeek"
+    PROVIDER = Provider.DEEPSEEK
     BALANCE_QUERY_VIA = "api_key"
 
     def _fetch_account_status(self) -> AccountStatus:
@@ -75,6 +79,7 @@ class ZAIService(OpenAIService):
     API_KEY_ENV = "ZAI_API_KEY"
     BASE_URL = ZAI_API_URL
     SERVICE_NAME = "Z.AI"
+    PROVIDER = Provider.ZAI
     # No balance endpoint in the published API reference (verified 2026-08-04
     # against docs.z.ai — billing is dashboard-only). Consumers estimate from
     # their usage ledger; CreditsExhaustedError ("insufficient balance", 1113)
@@ -88,6 +93,7 @@ class XAIService(OpenAIService):
     API_KEY_ENV = "XAI_API_KEY"
     BASE_URL = XAI_API_URL
     SERVICE_NAME = "xAI"
+    PROVIDER = Provider.XAI
     # Balance exists but only on the separate Management API host
     # (management-api.x.ai .../prepaid/balance) with a management key —
     # a different credential + team id. Not implemented; see repo TODO.
@@ -100,6 +106,7 @@ class MoonshotService(OpenAIService):
     API_KEY_ENV = "MOONSHOT_API_KEY"
     BASE_URL = MOONSHOT_API_URL
     SERVICE_NAME = "Moonshot"
+    PROVIDER = Provider.MOONSHOT
     BALANCE_QUERY_VIA = "api_key"
 
     def _fetch_account_status(self) -> AccountStatus:
@@ -131,6 +138,7 @@ class OpenRouterService(OpenAIService):
     API_KEY_ENV = "OPENROUTER_API_KEY"
     BASE_URL = OPENROUTER_API_URL
     SERVICE_NAME = "OpenRouter"
+    PROVIDER = Provider.OPENROUTER
     BALANCE_QUERY_VIA = "api_key"
     # Optional upgrade: account-level remaining credits need a MANAGEMENT key
     # (GET /credits rejects inference keys). If this env var is set, the fetch

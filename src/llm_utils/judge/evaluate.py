@@ -42,6 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
+from ..base_llm_service import redact_secrets
 from ..exceptions import AccountFatalError, RetentionPolicyError
 from ..llm_services.typesafe_service import ChoiceAnswer, NoulAnswer, _parse_answer
 from .backends import Backend, JudgeEvaluation
@@ -106,11 +107,49 @@ def _cache_key(qset: QuestionSet, backend: Any) -> str:
     return f"{qset.answers_hash}:{extra}" if extra else qset.answers_hash
 
 
+def _canonical(state: Any) -> str:
+    return json.dumps(state, sort_keys=True, ensure_ascii=False)
+
+
 def _state_hash(state: Any) -> str:
-    """A row's text, hashed: new text under an old id asks again."""
-    text = state if isinstance(state, str) else json.dumps(state, sort_keys=True,
-                                                           ensure_ascii=False)
+    """A row's text, hashed: new text under an old id asks again. A string
+    that reads as the serialized form of a non-string value (``"[]"``,
+    ``'{"a": 1}'``) is marked as a string, so it never shares a hash with
+    that value; every other string hashes as before."""
+    if isinstance(state, str):
+        text = state
+        try:
+            value = json.loads(state)
+        except ValueError:
+            value = state
+        if not isinstance(value, str) and _canonical(value) == state:
+            text = "str:" + state
+    else:
+        text = _canonical(state)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _backend_model(backend: Any) -> Optional[str]:
+    """The model a backend asks: an LLM backend's ``model``, else its
+    service's model id; None when the backend names neither."""
+    model = getattr(backend, "model", None)
+    if isinstance(model, str) and model:
+        return model
+    model_id = getattr(getattr(getattr(backend, "service", None), "model", None), "model_id", None)
+    return model_id if isinstance(model_id, str) and model_id else None
+
+
+def _same_model(rec: Mapping[str, Any], backend: Any, model: Optional[str]) -> bool:
+    """Whether a cached record was answered by the model this backend asks.
+    Records carry ``backend_model``; older records of a backend with a
+    ``model`` attribute are checked by the answering model they stored."""
+    if model is None:
+        return True
+    if "backend_model" in rec:
+        return rec["backend_model"] == model
+    if isinstance(getattr(backend, "model", None), str):
+        return rec.get("model") == model
+    return True
 
 
 def _record(rid: str, qset: QuestionSet, ev: Any) -> dict:
@@ -147,11 +186,13 @@ def read_cache(cache_dir: Union[str, Path], backend_name: str,
     out: Dict[str, dict] = {}
     if not path.exists():
         return out
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
+    # Bytes, decoded line by line: a crash inside a multibyte character
+    # spoils that line only, never the read of the whole file.
+    with open(path, "rb") as fh:
+        for raw in fh:
             try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
+                rec = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
                 continue                       # a line cut short by a crash
             if not isinstance(rec, dict):
                 continue
@@ -186,10 +227,14 @@ def _workers(backend: Any, override: Any, settings: Mapping[str, Any]) -> int:
 def _answer_backend(qset: QuestionSet, rows: List[dict], backend: Backend,
                     cache_dir: Path, personal_data: bool, workers: int) -> Dict[str, Any]:
     key = _cache_key(qset, backend)
+    model = _backend_model(backend)
     cached = read_cache(cache_dir, backend.name, qset, key=key)
-    # Only records of these rows, asked about their current text, count.
+    # Only records of these rows, asked about their current text by this
+    # backend's model, count.
     cached = {r["id"]: cached[r["id"]] for r in rows if r["id"] in cached
-              and cached[r["id"]].get("state_hash") == _state_hash(r["state"])}
+              and cached[r["id"]].get("state_hash") == _state_hash(r["state"])
+              and _same_model(cached[r["id"]], backend, model)}
+    stamp = {"backend_model": model} if model is not None else {}
     todo = [r for r in rows if cached.get(r["id"], {}).get("status") != "ok"]
     path = cache_path(cache_dir, backend.name)
     aborted: Optional[str] = None
@@ -200,7 +245,7 @@ def _answer_backend(qset: QuestionSet, rows: List[dict], backend: Backend,
             ev = backend.evaluate(row["state"], qset, personal_data=personal_data)
             features(ev, qset)                 # a missing or mistyped answer fails the row
             return {**_record(row["id"], qset, ev), "answers_hash": key,
-                    "state_hash": _state_hash(row["state"])}
+                    "state_hash": _state_hash(row["state"]), **stamp}
         except RetentionPolicyError as e:
             status, err = "refused", e
         except AccountFatalError:
@@ -208,8 +253,9 @@ def _answer_backend(qset: QuestionSet, rows: List[dict], backend: Backend,
         except Exception as e:  # noqa: BLE001 (one row's failure is recorded, then retried)
             status, err = "error", e
         return {"id": row["id"], "status": status, "answers_hash": key,
-                "state_hash": _state_hash(row["state"]),
-                "error_class": type(err).__name__, "error": str(err)[:_ERROR_CHARS]}
+                "state_hash": _state_hash(row["state"]), **stamp,
+                "error_class": type(err).__name__,
+                "error": redact_secrets(err)[:_ERROR_CHARS]}
 
     if todo:
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -225,7 +271,7 @@ def _answer_backend(qset: QuestionSet, rows: List[dict], backend: Backend,
                     rec = fut.result()
                 except AccountFatalError as e:
                     if aborted is None:
-                        aborted = f"{type(e).__name__}: {str(e)[:_ERROR_CHARS]}"
+                        aborted = f"{type(e).__name__}: {redact_secrets(e)[:_ERROR_CHARS]}"
                         for other in futures:
                             other.cancel()
                     continue
@@ -649,6 +695,10 @@ def eval_backends(qset: QuestionSet, rows: Sequence[Mapping[str, Any]],
     names = [b.name for b in backends]
     if len(set(names)) != len(names) or not names:
         raise ValueError(f"backend names must be present and unique, got {names}")
+    files = [cache_path(cache_dir, n) for n in names]
+    if len(set(files)) != len(files):
+        raise ValueError(f"backend names {names} share a cache file; give each backend "
+                         f"a name that differs in letters, digits, '.', '_' or '-'")
     settings = judge_settings(eval_splits=eval_splits, fit_fraction=fit_fraction, seed=seed,
                               split_strategy=split_strategy, group_key=group_key, time_key=time_key)
     splits = _split_indices(checked, [qset.label_names.index(r["label"]) for r in checked], settings)

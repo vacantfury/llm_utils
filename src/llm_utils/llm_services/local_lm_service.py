@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from typing import List, Tuple, Optional, Any
 
 from ..base_llm_service import (
-    BaseLLMService, make_mechanism_error, text_or_empty_output,
+    BaseLLMService, make_mechanism_error, require_unique_ids, text_or_empty_output,
 )
 from ..llm_model import LLMModel
 from ..constants import DEFAULT_LOCAL_BATCH_SIZE
@@ -378,6 +378,10 @@ class LocalLMService(BaseLLMService):
         max_tokens = kwargs.get('max_tokens', self.max_tokens)
         top_p = kwargs.get('top_p', self.top_p)
         batch_size = kwargs.get('batch_size', DEFAULT_LOCAL_BATCH_SIZE)
+
+        # Results are kept by id: a repeated id is refused before generating.
+        conversations = list(conversations)
+        require_unique_ids(conversations)
 
         # MPS workaround: force batch_size=1 to avoid hanging
         if self.device == "mps" and batch_size > 1:

@@ -45,6 +45,9 @@ _lock = threading.Lock()
 _spent = 0.0
 _reserved = 0.0
 _committed: Dict[str, float] = {}
+# Harvested batches whose outcome rows this run has recorded (service name,
+# batch id): one claim per batch, whichever instance or thread harvests it.
+_claimed: set = set()
 _local = threading.local()
 
 
@@ -109,12 +112,30 @@ def spend_status() -> SpendStatus:
 
 
 def reset_run_spend() -> None:
-    """Zero the run's counters (tests; a long-lived process starting a new run)."""
+    """Zero the run's counters and batch-record claims (tests; a long-lived
+    process starting a new run)."""
     global _spent, _reserved
     with _lock:
         _spent = 0.0
         _reserved = 0.0
         _committed.clear()
+        _claimed.clear()
+
+
+def claim_batch_record(key) -> bool:
+    """True for the one caller this run that records a batch's outcome rows
+    (``key`` names the service and batch); False once it is claimed."""
+    with _lock:
+        if key in _claimed:
+            return False
+        _claimed.add(key)
+        return True
+
+
+def release_batch_record(key) -> None:
+    """Give a claim back: the harvest failed before recording."""
+    with _lock:
+        _claimed.discard(key)
 
 
 def record(cost: float) -> None:

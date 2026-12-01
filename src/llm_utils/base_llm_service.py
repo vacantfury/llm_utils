@@ -12,6 +12,7 @@ import asyncio
 import functools
 import inspect
 import random
+import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, asdict
@@ -52,6 +53,28 @@ _RATE_LIMIT_PATTERNS = (
     "throttl",            # AWS ThrottlingException / "throttled" / "throttle"
     "toomanyrequests",    # AWS TooManyRequestsException (no spaces)
 )
+
+
+# Credential-shaped substrings a provider can echo back in an error message
+# (a rejected key, a bearer token). Masked before error text reaches a log
+# line, a mechanism-error string or a durable cache; the classifiers below
+# still read the raw text.
+_SECRET_PATTERNS = (
+    re.compile(r"\b(?:sk|pk|rk|xai|ghp|gho)-[A-Za-z0-9_\-*.]{8,}"),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}"),
+    re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+    re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._\-~+/=]{8,}"),
+    re.compile(r"(?i)((?:api[_\- ]?key|x-api-key|access[_\- ]?token|auth[_\- ]?token"
+               r"|secret|password)[\"']?\s*(?:[:=]|provided:?)\s*[\"']?)[^\s\"',;)]{6,}"),
+)
+
+
+def redact_secrets(text: Any) -> str:
+    """``text`` as a string with credential-shaped substrings masked."""
+    out = str(text)
+    for pattern in _SECRET_PATTERNS:
+        out = pattern.sub(lambda m: (m.group(1) if m.groups() else "") + "[redacted]", out)
+    return out
 
 
 def is_rate_limit_error(exc: BaseException) -> bool:
@@ -248,6 +271,40 @@ def empty_output_reason(response: Any) -> Optional[str]:
     return response.reason if isinstance(response, EmptyOutput) else None
 
 
+# Finish reasons that mean the provider stopped at an output-length limit
+# (OpenAI and vLLM "length", Anthropic and Bedrock "max_tokens", Google
+# MAX_TOKENS, Anthropic "model_context_window_exceeded"), compared lowercase.
+_TRUNCATION_REASONS = frozenset({
+    "length", "max_tokens", "model_context_window_exceeded"})
+
+
+class TruncatedOutput(str):
+    """A nonempty model output cut at a length limit: the partial text, with
+    ``.reason``, the provider's finish/stop reason. Compares, hashes,
+    serializes and strips like the plain string it holds; string operations
+    return plain ``str``, so read the reason from the returned value."""
+
+    reason: str
+
+    def __new__(cls, text: str, reason: str):
+        obj = super().__new__(cls, text)
+        obj.reason = reason
+        return obj
+
+    def __reduce__(self):
+        return (TruncatedOutput, (str(self), self.reason))
+
+
+def is_truncated_output(response: Any) -> bool:
+    """True iff ``response`` is a partial answer cut at a length limit."""
+    return isinstance(response, TruncatedOutput)
+
+
+def truncation_reason(response: Any) -> Optional[str]:
+    """The provider's length-limit reason of a truncated output, or None."""
+    return response.reason if isinstance(response, TruncatedOutput) else None
+
+
 def _reason_name(reason: Any) -> str:
     """A provider reason as a plain string: an enum by its name (Google's
     ``FinishReason.SAFETY`` -> ``"SAFETY"``), None as ``"unknown"``."""
@@ -266,8 +323,10 @@ def text_or_empty_output(
     legacy_text: str = "",
     legacy_blank_only: bool = False,
 ) -> str:
-    """``text`` when it holds visible characters, else an ``EmptyOutput``
-    carrying ``reason``. Services call this on every successful response.
+    """``text`` when it holds visible characters (a ``TruncatedOutput``
+    carrying ``reason`` when the provider stopped at a length limit), else an
+    ``EmptyOutput`` carrying ``reason``. Services call this on every
+    successful response.
 
     ``legacy_text`` is the route's earlier placeholder, returned only under
     ``empty_output.legacy_placeholders``. ``legacy_blank_only`` keeps a
@@ -275,6 +334,9 @@ def text_or_empty_output(
     (Claude, Google, local) pass whitespace-only text through unchanged.
     """
     if text and text.strip():
+        name = _reason_name(reason)
+        if name.lower() in _TRUNCATION_REASONS:
+            return TruncatedOutput(text, name)
         return text
     legacy = bool(_config.get("empty_output.legacy_placeholders"))
     if legacy and legacy_blank_only and text:
@@ -301,6 +363,47 @@ _CONVERSATION_ENTRY_POINTS = frozenset({
     "batch_chat", "batch_chat_with_logprobs", "submit_batch_chat"})
 
 
+class _Transport:
+    """The destination a service class sends to, for the mainland check: its
+    ``PROVIDER`` (the built-in API services declare one), so a class whose
+    endpoint is mainland is refused even with a model row from elsewhere."""
+
+    def __init__(self, cls: type):
+        provider = getattr(cls, "PROVIDER", None)
+        self.jurisdiction = getattr(provider, "jurisdiction", None)
+        self.model_id = f"{cls.__name__} endpoint"
+
+
+def require_row_provider(service: Any, model: Any) -> None:
+    """Refuse, before any client is built, a model row from another provider
+    than the one this service class sends to (``PROVIDER``): the row's
+    jurisdiction and opt-ins would be judged on one route while the request
+    went to another. A class without ``PROVIDER`` is not checked."""
+    expected = getattr(type(service), "PROVIDER", None)
+    if expected is None:
+        return
+    got = getattr(model, "provider", None)
+    if got is not expected:
+        raise ValueError(
+            f"{type(service).__name__} sends to {expected.value}, but model "
+            f"{getattr(model, 'model_id', model)!r} is a "
+            f"{getattr(got, 'value', got)!r} row; build the service the row names "
+            f"(LLMServiceFactory.create(model)). Nothing was sent.")
+
+
+def require_unique_ids(conversations: Any) -> None:
+    """Refuse a job whose conversation ids repeat, before anything is sent:
+    results are matched back by id, so a repeated id would give every one of
+    its positions the same answer."""
+    seen: set = set()
+    for cid, _messages in conversations:
+        if cid in seen:
+            raise ValueError(
+                f"conversation id {cid!r} appears more than once; ids must be "
+                f"unique within one call. Nothing was sent.")
+        seen.add(cid)
+
+
 def _spend_guard(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
     """Wrap one paid entry point with the mainland-endpoint opt-in
     (``llm_utils.prc_endpoint_policy``) and the run spend cap (``llm_utils.spend``).
@@ -312,6 +415,7 @@ def _spend_guard(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
         require_prc_allowed(getattr(self, "model", None))   # mainland endpoints are opt-in per process
+        require_prc_allowed(_Transport(type(self)))          # ... judged by where this class sends, too
         if _spend.in_guard() or not self._spend_capped():
             return fn(self, *args, **kwargs)
         if name in _CONVERSATION_ENTRY_POINTS:
@@ -428,14 +532,16 @@ class BaseLLMService(ABC):
         """Register a callable invoked after every recorded call (all services).
 
         The hook must be cheap; exceptions it raises are swallowed (one stderr
-        warning per process) — accounting must never kill a call.
+        warning per process) — accounting must never kill a call. Called
+        through any service class, it sets the one process-wide slot the
+        recorders read.
         """
-        cls._usage_hook = hook
+        BaseLLMService._usage_hook = hook
 
     @classmethod
     def clear_usage_hook(cls) -> None:
         """Unregister the usage hook."""
-        cls._usage_hook = None
+        BaseLLMService._usage_hook = None
 
     def __init__(
         self,
@@ -585,7 +691,7 @@ class BaseLLMService(ABC):
         """
         provider = getattr(self.model, "provider", None)
         provider_name = getattr(provider, "value", None) or self.__class__.__name__
-        detail = str(error)[:200]
+        detail = redact_secrets(error)[:200]
         if is_credit_exhausted_error(error):
             from .exceptions import CreditsExhaustedError
             raise CreditsExhaustedError(
@@ -610,6 +716,62 @@ class BaseLLMService(ABC):
     def reset_usage(self) -> None:
         self.algorithm_usage = UsageStats()
         self.total_usage = UsageStats()
+
+    # ------------------------------------------------------------------
+    # Pricing and batch accounting helpers.
+    # ------------------------------------------------------------------
+
+    def _call_cost(self, input_tokens: int, output_tokens: int,
+                   model: Any = None, discount: float = 1.0) -> float:
+        """Dollar cost of one call at ``model``'s list prices (default this
+        service's model), on the row's long-context tier when the input
+        passes its threshold, times ``discount`` (the batch price factor)."""
+        m = model if model is not None else self.model
+        in_price, out_price = m.input_price, m.output_price
+        tier = getattr(m, "long_context", None)
+        if tier and input_tokens > tier[0]:
+            in_price, out_price = tier[1], tier[2]
+        return (input_tokens * in_price + output_tokens * out_price) / 1_000_000 * discount
+
+    def _priced_model(self, returned_id: Any) -> Any:
+        """The registry row to price a harvested result with: the row of this
+        provider whose id the provider's returned model id names (exactly, or
+        as a dated snapshot ``<id>-...``), else this service's own row."""
+        if not isinstance(returned_id, str) or not returned_id:
+            return self.model
+        returned_id = returned_id.removeprefix("models/")
+        if returned_id == getattr(self.model, "model_id", None):
+            return self.model
+        from .llm_model import LLMModel
+        provider = getattr(self.model, "provider", None)
+        matches = [m for m in LLMModel if m.provider is provider and (
+            returned_id == m.model_id or returned_id.startswith(m.model_id + "-"))]
+        return max(matches, key=lambda m: len(m.model_id)) if matches else self.model
+
+    # A batch's outcome rows are recorded once per run (``llm_utils.spend``
+    # holds the claims, keyed by service name and batch id): every instance
+    # and thread asks the same registry, so two harvests record it once.
+
+    def _batch_key(self, batch_id: str) -> tuple:
+        return (getattr(self, "SERVICE_NAME", type(self).__name__), str(batch_id))
+
+    def _claim_batch_record(self, batch_id: str) -> bool:
+        """True for the one caller this run that records this batch's outcome
+        rows; False when another harvest already claimed it."""
+        return _spend.claim_batch_record(self._batch_key(batch_id))
+
+    def _release_batch_record(self, batch_id: str) -> None:
+        """Give a claim back when the harvest failed before recording."""
+        _spend.release_batch_record(self._batch_key(batch_id))
+
+    def _hold_running_batch(self, batch_id: str) -> None:
+        """A blocking batch gave up waiting while the provider keeps running
+        it: move this call's spend reservation onto the batch id (as
+        ``submit_batch_chat`` does), so the cap keeps counting it until
+        ``harvest_batch_chat`` settles it."""
+        hold = _spend._current.get()
+        if hold is not None and hold.remaining > 0:
+            _spend.commit_batch(batch_id, hold.remaining * self.BATCH_COST_DISCOUNT)
 
     # How this provider's remaining-credit balance can be queried, statically
     # discoverable so a monitor can branch policy WITHOUT a network call:
@@ -684,7 +846,7 @@ class BaseLLMService(ABC):
                     wait = _backoff_seconds(attempt, max_wait=max_wait_seconds)
                     logger.warning(
                         f"{label}: rate-limit, retry {attempt + 1}/{retries} "
-                        f"after {wait:.1f}s — {str(e)[:120]}")
+                        f"after {wait:.1f}s — {redact_secrets(e)[:120]}")
                     time.sleep(wait)
                     continue
                 raise
@@ -710,7 +872,7 @@ class BaseLLMService(ABC):
                     wait = _backoff_seconds(attempt, max_wait=max_wait_seconds)
                     logger.warning(
                         f"{label}: rate-limit, retry {attempt + 1}/{retries} "
-                        f"after {wait:.1f}s — {str(e)[:120]}")
+                        f"after {wait:.1f}s — {redact_secrets(e)[:120]}")
                     await asyncio.sleep(wait)
                     continue
                 raise
@@ -741,12 +903,15 @@ class BaseLLMService(ABC):
         input; per request output = ``expected_output_tokens``, else the
         smaller of the output budget and ``spend_cap.assumed_output_tokens``."""
         from . import config
-        if name == "chat_structured":
+        if name in ("chat", "chat_structured"):
             prompt = args[0] if args else kwargs.get("prompt", "")
-            system = args[2] if len(args) > 2 else kwargs.get("system_message")
+            at = 2 if name == "chat_structured" else 1
+            system = args[at] if len(args) > at else kwargs.get("system_message")
             conversations = [("_one", [(prompt, None)])]
         else:
-            conversations = args[0] if args else kwargs.get("conversations", [])
+            # An OrderedParts message is sized as its (text, images) view.
+            from .llm_services.ordered_parts import tuple_view
+            conversations = tuple_view(args[0] if args else kwargs.get("conversations", []))
             system = args[1] if len(args) > 1 else kwargs.get("system_message")
         max_tokens = kwargs.get("max_tokens", getattr(self, "max_tokens", 0)) or 0
         budget = getattr(self, "_output_budget", None)

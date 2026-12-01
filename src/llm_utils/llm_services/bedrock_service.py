@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 from ..base_llm_service import (
     BaseLLMService, _backoff_seconds, is_account_fatal_error, is_rate_limit_error,
-    make_mechanism_error, text_or_empty_output,
+    make_mechanism_error, redact_secrets, text_or_empty_output,
 )
 from ..exceptions import FatalModelError, InvalidCredentialError
 from ..llm_model import LLMModel
@@ -202,8 +202,13 @@ class BedrockService(BaseLLMService):
         temperature: float,
         max_tokens: int,
         is_test: bool,
+        stop: Optional[list] = None,
     ) -> str:
         async with sem:
+            if stop:
+                # A sibling hit a fatal error: this request is never sent.
+                return make_mechanism_error(
+                    f"not sent: the batch stopped on {type(stop[0]).__name__}")
             for attempt in range(self.max_retries + 1):
                 try:
                     response = await asyncio.to_thread(
@@ -211,9 +216,10 @@ class BedrockService(BaseLLMService):
                         bedrock_msgs, system_message, temperature, max_tokens,
                     )
                 except Exception as e:
-                    err = str(e)
-                    dead_creds = any(m in err for m in _CREDENTIAL_MARKERS)
-                    no_access = any(m in err for m in _ACCESS_MARKERS)
+                    raw = str(e)
+                    err = redact_secrets(raw)
+                    dead_creds = any(m in raw for m in _CREDENTIAL_MARKERS)
+                    no_access = any(m in raw for m in _ACCESS_MARKERS)
                     if (not (is_account_fatal_error(e) or dead_creds or no_access)
                             and is_rate_limit_error(e)
                             and attempt < self.max_retries):
@@ -308,11 +314,24 @@ class BedrockService(BaseLLMService):
 
         async def _run() -> List[str]:
             sem = asyncio.Semaphore(self.max_concurrency)
-            tasks = [
-                self._one_call(sem, msgs, system_message, temperature, max_tokens, is_test)
-                for _, msgs in prepared
-            ]
-            return await asyncio.gather(*tasks)
+            stop: list = []      # the first fatal error; queued requests stay unsent
+
+            async def one(msgs):
+                try:
+                    return await self._one_call(
+                        sem, msgs, system_message, temperature, max_tokens, is_test, stop)
+                except Exception as e:
+                    stop.append(e)
+                    raise
+
+            # Every request already sent finishes and is recorded before a
+            # fatal error propagates (a cancelled await would leave a billed
+            # call unrecorded).
+            out = await asyncio.gather(*(one(msgs) for _, msgs in prepared),
+                                       return_exceptions=True)
+            if stop:
+                raise stop[0]
+            return out
 
         responses = asyncio.run(_run())
         return [(cid, resp) for (cid, _), resp in zip(prepared, responses)]
