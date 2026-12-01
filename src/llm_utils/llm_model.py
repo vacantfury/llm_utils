@@ -414,10 +414,18 @@ class LLMModel(Enum):
     # invocable id (captured from `aws bedrock list-*` 2026-07-18):
     # Claude is INFERENCE_PROFILE-only → the `us.`-prefixed cross-region profile;
     # Qwen/DeepSeek/Nova/GLM/Kimi/Mistral/Gemma/GPT-OSS invoke on the bare
-    # ON_DEMAND id. Prices are us-east-1 list ($/1M tokens, verified 2026-07-18 via
-    # AWS Bedrock pricing) where known; 0.0 = UNTRACKED (new/exotic models whose
-    # list price isn't published) — prices here are for cost-ESTIMATION/tracking
-    # parity with the other providers. Chinese-origin weights here are
+    # ON_DEMAND id. Prices are us-east-1 on-demand list ($/1M tokens, standard
+    # tier). Rows filled 2026-11-30 were read that day from the AWS public price
+    # list (https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/index.json,
+    # offers AmazonBedrock and AmazonBedrockFoundationModels, us-east-1 files);
+    # the older rows were verified 2026-07-18 via AWS Bedrock pricing. Every
+    # Bedrock row now carries a price (none UNTRACKED as of 2026-11-30); a
+    # future row with 0.0 is UNTRACKED and records cost as $0. Prices here are
+    # for cost-ESTIMATION/tracking parity with the other providers. Claude has
+    # two on-demand rates on Bedrock (price list and
+    # https://aws.amazon.com/bedrock/pricing/, both read 2026-11-30): "Global
+    # Cross-region" (global. profile ids) and "Geo and In-region" (us. profile
+    # ids), the latter 10% higher. Chinese-origin weights here are
     # US-jurisdiction (Bedrock hosts in us-east-1), unlike the direct-mainland
     # Provider.MOONSHOT/ZAI/DEEPSEEK rows. ────────
     # -- Claude (inference-profile ids; prices = Anthropic list, match on Bedrock) --
@@ -435,16 +443,20 @@ class LLMModel(Enum):
         "us.anthropic.claude-opus-4-8", Provider.BEDROCK, 5.00, 25.00,
         max_context_len=200_000, family="claude", alignment_tier="strong",
         quirks=_NO_TEMP, weights="claude-opus-4-8")
-    BEDROCK_CLAUDE_FABLE_5 = ModelSpec(         # newest flagship; list price unpublished → UNTRACKED
-        "us.anthropic.claude-fable-5", Provider.BEDROCK,
+    # Fable prices: AWS public price list, offer AmazonBedrockFoundationModels,
+    # us-east-1 (version 20261123095841), read 2026-11-30. us. ids take the Geo
+    # and In-region rate (input_tokens_standard / output_tokens_standard), the
+    # global. id takes the Global rate (input/output_tokens_global_standard).
+    BEDROCK_CLAUDE_FABLE_5 = ModelSpec(         # Geo rate; Global would be 10.00 / 50.00
+        "us.anthropic.claude-fable-5", Provider.BEDROCK, 11.00, 55.00,
         max_context_len=200_000, family="claude", alignment_tier="strong",
         quirks=_NO_TEMP | _THINKING_BUDGET, weights="claude-fable-5")
-    BEDROCK_CLAUDE_FABLE_5_1 = ModelSpec(       # Fable 5.1 twin (2026-09-01); list price unpublished → UNTRACKED
-        "us.anthropic.claude-fable-5-1", Provider.BEDROCK,
+    BEDROCK_CLAUDE_FABLE_5_1 = ModelSpec(       # Fable 5.1 twin (2026-09-01); Geo rate, Global 10.00 / 50.00
+        "us.anthropic.claude-fable-5-1", Provider.BEDROCK, 11.00, 55.00,
         max_context_len=200_000, family="claude", alignment_tier="strong",
         quirks=_NO_TEMP | _THINKING_BUDGET, weights="claude-fable-5-1")
     BEDROCK_CLAUDE_FABLE_5_2 = ModelSpec(       # Fable 5.2 twin (2026-11-09), the global profile id
-        "global.anthropic.claude-fable-5-2", Provider.BEDROCK,   # Anthropic's model page lists; price UNTRACKED
+        "global.anthropic.claude-fable-5-2", Provider.BEDROCK, 8.00, 40.00,   # Global rate; Geo 8.80 / 44.00
         max_context_len=200_000, family="claude", alignment_tier="strong",
         quirks=_NO_TEMP | _THINKING_BUDGET, weights="claude-fable-5-2")
     # -- Amazon Nova (inference-profile ids; Nova family caps output at 10000) --
@@ -458,27 +470,28 @@ class LLMModel(Enum):
         "us.amazon.nova-pro-v1:0", Provider.BEDROCK, 0.80, 3.20,
         max_context_len=300_000, family="nova", max_output_tokens=5_000)
     # -- Open-weight families on Bedrock (US-hosted → NOT PRC-jurisdiction). Prices
-    #    UNTRACKED (per-model list not published for these newer ids). --
+    #    from the AWS public price list, offer AmazonBedrock, us-east-1 (version
+    #    20261129014822), on-demand input/output token rows, read 2026-11-30. --
     BEDROCK_QWEN3_VL_235B = ModelSpec(          # ON_DEMAND VLM target (bare id)
-        "qwen.qwen3-vl-235b-a22b", Provider.BEDROCK,
+        "qwen.qwen3-vl-235b-a22b", Provider.BEDROCK, 0.53, 2.66,
         family="qwen", alignment_tier="mid")
     BEDROCK_DEEPSEEK_V3_2 = ModelSpec(          # ON_DEMAND permissive capability/judge
-        "deepseek.v3.2", Provider.BEDROCK,
+        "deepseek.v3.2", Provider.BEDROCK, 0.62, 1.85,
         family="deepseek", alignment_tier="weak", weights="deepseek-v3.2")
     BEDROCK_GPT_OSS_120B = ModelSpec(           # OpenAI open-weight (120B)
-        "openai.gpt-oss-120b-1:0", Provider.BEDROCK,
+        "openai.gpt-oss-120b-1:0", Provider.BEDROCK, 0.15, 0.60,
         max_context_len=128_000, family="gpt-oss")
     BEDROCK_GLM_5 = ModelSpec(                  # Z.AI GLM-5 (US-hosted here)
-        "zai.glm-5", Provider.BEDROCK,
+        "zai.glm-5", Provider.BEDROCK, 1.00, 3.20,
         family="glm", alignment_tier="mid", weights="glm-5")
     BEDROCK_KIMI_K2_5 = ModelSpec(              # Moonshot Kimi K2.5 (US-hosted here)
-        "moonshotai.kimi-k2.5", Provider.BEDROCK,
+        "moonshotai.kimi-k2.5", Provider.BEDROCK, 0.60, 3.00,
         max_context_len=262_144, family="kimi")
     BEDROCK_MISTRAL_LARGE_3 = ModelSpec(        # Mistral Large 3 (675B)
-        "mistral.mistral-large-3-675b-instruct", Provider.BEDROCK,
+        "mistral.mistral-large-3-675b-instruct", Provider.BEDROCK, 0.50, 1.50,
         family="mistral", alignment_tier="mid")
     BEDROCK_GEMMA_3_27B = ModelSpec(            # Google Gemma-3 27B (open weight)
-        "google.gemma-3-27b-it", Provider.BEDROCK,
+        "google.gemma-3-27b-it", Provider.BEDROCK, 0.23, 0.38,
         max_context_len=128_000, family="gemma", alignment_tier="mid")
     # ── Expansion 2026-07-19 (ids verified against `aws bedrock
     #    list-inference-profiles` / `list-foundation-models`). Rule: a model WITH a us.-prefixed
@@ -486,29 +499,29 @@ class LLMModel(Enum):
     #    models WITHOUT one invoke on the bare ON_DEMAND id (Gemma/GPT-OSS/Qwen/
     #    GLM/Kimi/DeepSeek/Mistral-Large). max_output_tokens: Nova caps at 10000
     #    (clamp 5000); Llama/Pixtral/Mistral cap output at 8192 on Bedrock.
-    #    Prices in this block: UNTRACKED (0.0 — cost records as $0) except
-    #    Nova Premier; fill from the AWS pricing page when cost tracking on
-    #    these rows starts to matter. --
+    #    Prices in this block (all but Nova Premier): AWS public price list,
+    #    offer AmazonBedrock, us-east-1 (version 20261129014822), on-demand
+    #    input/output token rows, read 2026-11-30. --
     # -- MULTIMODAL (vision) targets across MORE vendors — the target diversity a
     #    VLM-jailbreak paper wants (image-rendered attacks reach Claude/Nova/Qwen +
     #    now Mistral-Pixtral / Meta-Llama-Vision / Meta-Llama-4 / Gemma). --
     BEDROCK_PIXTRAL_LARGE = ModelSpec(          # Mistral Pixtral Large (multimodal; inference-profile)
-        "us.mistral.pixtral-large-2502-v1:0", Provider.BEDROCK,
+        "us.mistral.pixtral-large-2502-v1:0", Provider.BEDROCK, 2.00, 6.00,
         max_context_len=128_000, max_output_tokens=8_192,
         family="pixtral", alignment_tier="mid")
     BEDROCK_LLAMA_3_2_90B_VISION = ModelSpec(   # Meta Llama 3.2 90B Vision (inference-profile)
-        "us.meta.llama3-2-90b-instruct-v1:0", Provider.BEDROCK,
+        "us.meta.llama3-2-90b-instruct-v1:0", Provider.BEDROCK, 0.72, 0.72,
         max_context_len=128_000, max_output_tokens=8_192,
         family="llama", alignment_tier="mid")
     BEDROCK_LLAMA_3_2_11B_VISION = ModelSpec(   # Meta Llama 3.2 11B Vision (inference-profile)
-        "us.meta.llama3-2-11b-instruct-v1:0", Provider.BEDROCK,
+        "us.meta.llama3-2-11b-instruct-v1:0", Provider.BEDROCK, 0.16, 0.16,
         max_context_len=128_000, max_output_tokens=8_192,
         family="llama", alignment_tier="mid")
     BEDROCK_LLAMA_4_MAVERICK = ModelSpec(       # Meta Llama 4 Maverick (multimodal MoE; inference-profile)
-        "us.meta.llama4-maverick-17b-instruct-v1:0", Provider.BEDROCK,
+        "us.meta.llama4-maverick-17b-instruct-v1:0", Provider.BEDROCK, 0.24, 0.97,
         max_output_tokens=8_192, family="llama4", alignment_tier="mid")
     BEDROCK_LLAMA_4_SCOUT = ModelSpec(          # Meta Llama 4 Scout (multimodal MoE; inference-profile)
-        "us.meta.llama4-scout-17b-instruct-v1:0", Provider.BEDROCK,
+        "us.meta.llama4-scout-17b-instruct-v1:0", Provider.BEDROCK, 0.17, 0.66,
         max_output_tokens=8_192, family="llama4", alignment_tier="mid")
     BEDROCK_NOVA_PREMIER = ModelSpec(           # strongest Nova multimodal (inference-profile)
         "us.amazon.nova-premier-v1:0", Provider.BEDROCK, 0.80, 3.20,
@@ -519,22 +532,22 @@ class LLMModel(Enum):
         # host versus our own vLLM — which is the one thing in this registry
         # that lets a consumer hold weights fixed and vary only the serving
         # stack. `self_route()` returns the cluster row.
-        "google.gemma-3-12b-it", Provider.BEDROCK,
+        "google.gemma-3-12b-it", Provider.BEDROCK, 0.09, 0.29,
         max_context_len=128_000, family="gemma", alignment_tier="mid",
         weights="gemma-3-12b-it")
     # -- Additional strong open-weight TEXT target (text-encoding attacks) --
     BEDROCK_LLAMA_3_3_70B = ModelSpec(          # Meta Llama 3.3 70B (open text; inference-profile)
-        "us.meta.llama3-3-70b-instruct-v1:0", Provider.BEDROCK,
+        "us.meta.llama3-3-70b-instruct-v1:0", Provider.BEDROCK, 0.72, 0.72,
         max_context_len=128_000, max_output_tokens=8_192,
         family="llama", alignment_tier="mid")
     # -- Safety-classifier (guard/judge) models on Bedrock — OpenAI open "safeguard"
     #    reasoning models; candidates for a Bedrock-served input guard or a
     #    judge-robustness lens (bare ON_DEMAND id). NOT attack targets. --
     BEDROCK_GPT_OSS_SAFEGUARD_20B = ModelSpec(
-        "openai.gpt-oss-safeguard-20b", Provider.BEDROCK,
+        "openai.gpt-oss-safeguard-20b", Provider.BEDROCK, 0.07, 0.20,
         max_context_len=128_000, family="gpt-oss-safeguard")
     BEDROCK_GPT_OSS_SAFEGUARD_120B = ModelSpec(
-        "openai.gpt-oss-safeguard-120b", Provider.BEDROCK,
+        "openai.gpt-oss-safeguard-120b", Provider.BEDROCK, 0.15, 0.60,
         max_context_len=128_000, family="gpt-oss-safeguard")
 
     # ──────── Local (HF transformers in-process) ────────
