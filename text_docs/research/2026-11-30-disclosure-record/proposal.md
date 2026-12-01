@@ -1,41 +1,65 @@
 # Disclosure record per provider call: design proposal (llm_utils t27)
 
-Date: 2026-11-30. Status: proposal for the owner's review. Nothing is built: no code, config or test changes.
+Date: 2026-11-30. Status: proposal for the owner's review, revised the same day after a code review (section 15).
+Nothing is built: no code, config or test change.
 Home: this repo's AGENTS.md names no home for dated design proposals, so this file sits where the brief placed it.
-Paired task: agent_manager t274 (call ledger fields). Waiting on this design: courier t109, audit t41.
+Consumers that pair with this design are described by role here; which projects they are, their task records, the
+caller census and the cross-repo citations stay in this repo's gitignored `text_docs/private/`.
 
 ## 1. The problem in one example
 
 A script asks a model to summarize a note about a friend. It picks the Z.AI route because that route is cheap.
 The process has the mainland-endpoint opt-in set, because it also runs public evals. The note goes to a
 mainland-China endpoint. Nothing stops it, because the opt-in is per process, not per payload. Nothing records it
-either. If the first two sends hit rate limits and the third succeeds, there is no record that three sends left.
+either. If the first two sends hit rate limits and the third succeeds, no durable record shows that three sends left.
+
+The same gap has quieter forms. A request on a US gateway can be forwarded to a host that retains it. A judge wrapper
+can receive "this is personal" and drop it before the service sees it. A process can die after the body left and
+before any line was written.
 
 ## 2. What exists today
 
 - Usage recording is optional. `usage_callback.report` returns without building anything when no callback is
-  registered (`src/llm_utils/usage_callback.py:122-124`). The task's pointer `call_ledger.py:3` is stale: commit
-  4ca31bf removed that file and replaced it with this callback.
+  registered (`src/llm_utils/usage_callback.py:122-123`). The task's pointer `call_ledger.py`
+  is stale: commit 4ca31bf removed that file and replaced it with this callback.
 - A custom usage hook replaces the callback. `_record_usage` calls the hook, else the callback, never both
-  (`src/llm_utils/base_llm_service.py:389-405`). A hook without `status`/`error_class` keywords never sees a
-  failure at all (`base_llm_service.py:440-447`).
-- Failures are written once, after retries. `_record_failure` records "the final outcome ... after any retries"
-  (`base_llm_service.py:414-423`). A rate-limited attempt that is retried leaves no trace (`openai_service.py:224-248`,
-  `_retry_rate_limit_sync` and `_async` at `base_llm_service.py:575-631`).
-- Hidden attempts exist. The OpenAI and Anthropic clients are built without `max_retries`
-  (`openai_service.py:125-128`, `claude_service.py:78`), so the SDKs retry on their own. The code says so: "the SDK's
-  retry resends a request that was already sent" (`openai_service.py:55-56`). llm_utils sees none of these.
-- The PRC gate is per process, not per payload. `_spend_guard` calls `require_prc_allowed` before every paid entry
-  point (`base_llm_service.py:214-224`); the opt-in `LLM_UTILS_ALLOW_PRC_ENDPOINTS=1` declares the whole process
-  public or synthetic (`prc_endpoint_policy.py:1-14, 36-44`). A refusal raises and writes nothing.
-- Jurisdiction is a registry fact per provider: `us`, `prc` or `self` (`llm_model.py:67-97`). Local and SLURM are
-  `self`. It is never checked against the host a request actually reaches. Endpoint URLs: `constants.py:61-70`.
-- A per-call personal-data declaration exists once: `TypeSafeService.evaluate(..., personal_data=False)` refuses
-  personal data without a zero-retention statement (`typesafe_service.py:284-300`). Its default is "not personal".
-  `RetentionPolicyError` is exported for it (`exceptions.py:68`).
-- The Claude API gate refuses at service build time (`llm_service_factory.py:209`) and writes nothing.
-- Content-free requests (balance lookups, route probes, batch polls) go through `_bearer_get`
-  (`openai_compatible_services.py:36`) and `routes.py` and are never recorded.
+  (`base_llm_service.py:381`). A hook without `status`/`error_class` keywords never sees a failure.
+- Failures are written once, after retries (`_record_failure`, `base_llm_service.py:414`). A rate-limited attempt
+  that is retried leaves a log warning (`openai_service.py:240`) and no durable usage row
+  (`_retry_rate_limit_sync` and `_retry_rate_limit_async`, `base_llm_service.py:575` and `:604`).
+- Hidden attempts exist. The OpenAI and Anthropic clients are built without `max_retries`, so the installed SDKs
+  retry twice on their own. The code says so: "the SDK's retry resends a request that was already sent"
+  (`openai_service.py:55`). The OpenAI SDK also retries a generic exception raised inside its transport and rewraps it
+  as a connection error. llm_utils sees none of these resends.
+- The PRC gate is per process and covers only the guarded entry points. `_spend_guard` (`base_llm_service.py:214`)
+  calls `require_prc_allowed`, then reserves spend (`:243`), for the names in `_SPEND_GUARDED` (`:310`) plus
+  TypeSafe's `evaluate`. Claude's and Google's `chat` call their realtime path directly (`claude_service.py:345`,
+  `google_service.py:379`), so they pass neither the PRC gate nor the spend cap; both routes are US, so only the
+  cap is missed today. The opt-in `LLM_UTILS_ALLOW_PRC_ENDPOINTS=1` declares the whole process public or synthetic
+  (`prc_endpoint_policy.py`). A refusal raises and writes nothing. Balance lookups are deliberately exempt from the
+  opt-in so credit monitors work.
+- Jurisdiction is a registry fact per provider: `us`, `prc` or `self` (`Provider.jurisdiction` in `llm_model.py`).
+  It is never checked against what a request actually reaches. Three inputs can move the real destination away from
+  that fact: `api_params` can replace the registered model in the request (`openai_service.py:156`); a Bedrock
+  service takes its region at run time (`bedrock_service.py:94`), and a `global.` inference profile id may be served
+  from more than one region; OpenRouter's retention and upstream hosts depend on the account's routing policy
+  (`openai_compatible_services.py:126`). A SLURM endpoint URL comes from an injected server manager
+  (`slurm_cluster_service.py:233`). Endpoint URLs: `constants.py:61-70`.
+- Personal-data declarations exist in several places, all defaulting to "not personal": `TypeSafeService.evaluate`
+  and `aevaluate` (`typesafe_service.py:283`, `:325`), and the judge layer (`judge/backends.py:56`, `:81`, `:332`;
+  `judge/evaluate.py:619`). TypeSafe refuses a personal payload without a zero-retention statement
+  (`typesafe_service.py:296`, `RetentionPolicyError`, exported at `__init__.py:174`). `LLMBackend.evaluate` accepts
+  `personal_data` and calls the service without it (`judge/backends.py:332` to `:347`), and `LLMBackend` can run an
+  arbitrary completion function instead of a service.
+- The Claude API gate refuses at build time, in the factory (`llm_service_factory.py:209`) and in the service
+  constructor (`claude_service.py:53`), and writes nothing.
+- Content-free requests are never recorded. Balance lookups go through `_bearer_get`
+  (`openai_compatible_services.py:36`), route probes through `_http_probe` and an AWS identity call in `routes.py`.
+  Batch polls, downloads and deletes go through the provider SDKs (for OpenAI: `openai_service.py:346`, `:358`,
+  `:441`).
+- Batches have several physical sends per logical operation: OpenAI uploads a file, then creates a batch
+  (`openai_service.py:315`, `:320`); Claude and Google send every item inline in one create call
+  (`claude_service.py:263`, `google_service.py:246`). Usage is recorded per harvested item (`openai_service.py:401`).
 
 ## 3. Survey of existing tools (from memory; no source opened, all unverified)
 
@@ -54,179 +78,347 @@ either. If the first two sends hit rate limits and the third succeeds, there is 
 - **Conclusion.** None records destination jurisdiction or a declared data class, all lean toward content, and two
   add a third party. Adopt none as a dependency; borrow the OpenTelemetry names for shared fields.
 
-## 4. The record
+## 4. The design in one paragraph
 
-One record per wire attempt, and one per refusal. Never content, never a hash of content, never headers or keys.
+Every public entry point opens one logical operation: it resolves the data class, mints `call_id`, reserves spend
+once and refuses early what it can already see. Every physical send then passes through a recording transport that
+resolves the effective destination for that send (model, host, processors, retention), applies the refusal rules
+again with the real facts, durably appends an intent line with a fresh `attempt_id`, sends, and appends the outcome
+under the same id. A required fact that cannot be established refuses. Records never hold content. One store per
+machine holds them, readers ship before writers, and enforcement ships last.
 
-| name | type | who sets it | example |
-|---|---|---|---|
-| `record_id` | str (uuid hex) | llm_utils writer | `"5b0c9e..."` |
-| `ts` | str, ISO 8601 UTC, attempt end | llm_utils writer | `"2026-11-30T15:02:11Z"` |
-| `call_id` | str (uuid hex), one per entry-point call | admission wrapper | `"a41f..."` |
-| `request_index` | int, position in the batch (0 for `chat`) | service request loop | `17` |
-| `attempt` | int, 1-based wire sends for this request, SDK resends included | transport hook | `3` |
-| `entry_point` | str | admission wrapper | `"batch_chat"`, `"submit_batch_chat"`, `"balance"`, `"build"` |
-| `launch_point` | str | llm_utils (today's logic, `usage_callback.py:129-136`) | `"evals.run_judge"` |
-| `route` | str, provider value | registry | `"zai"` |
-| `model` | str | registry | `"glm-5"` |
-| `destination_host` | str, from the actual request URL | transport hook | `"api.z.ai"`, `"in-process"` |
-| `jurisdiction` | `us` / `prc` / `self` / `unknown` | llm_utils: route fact, checked against the host | `"prc"` |
-| `data_class` | `personal` / `public` / `synthetic` / `control` | caller declares; llm_utils resolves | `"public"` |
-| `class_source` | `call` / `service` / `process` / `fallback` / `content_free` | llm_utils | `"call"` |
-| `residency_need` | list of jurisdictions or null | caller declares | `["us"]` |
-| `bytes_attempted` | int, request body length built | transport hook | `18234` |
-| `bytes_sent` | int or null: body length once written; 0 if refused or never connected; null if unknown | transport hook | `18234` |
-| `outcome` | `ok` / `error` / `timeout` / `rate_limited` / `refused` | transport hook or decision point | `"rate_limited"` |
-| `error_class` | str or null | transport hook | `"RateLimitError"` |
-| `refusal_rule` | str or null (section 5) | decision point | `"prc_personal"` |
-| `is_test` | bool | caller (existing flag) | `false` |
+## 5. The record
 
-The field is `destination_host`, not `host`: the usage record and the call ledger already use `host` for the literal
-`"api"` (`usage_callback.py:46`).
+Four kinds of line, all in one store. Never content, never a hash of content, never headers or keys.
 
-**Where it is written.** A new module `llm_utils.disclosure` owns one append-only JSONL file per machine: the path
-in `LLM_UTILS_DISCLOSURE_LOG`, else `$XDG_STATE_HOME/llm_utils/disclosure.jsonl` (XDG's default state folder). One
-line per record, one `O_APPEND` write under a file lock, the same writer rule agent_manager's ledger uses. A
-consumer may add sinks with `add_disclosure_sink(fn)`; sinks are extra and can never replace the file. No usage
-hook or usage callback touches this channel.
+- `op`: one per logical operation, written at admission.
+- `intent`: one per physical send, written before any external I/O.
+- `outcome`: one per physical send, written after it ends, under the intent's `attempt_id`.
+- `refusal`: one per refusal, at admission or at a send.
 
-## 5. The refusal rule and the decision order
+An intent and its outcome count as one attempt. An intent with no outcome means the outcome and the bytes sent are
+unknown.
 
-Rules, in the order applied at the admission wrapper (per entry-point call) and again at the transport hook (per
-wire attempt, with the real host):
+| name | kinds | type | who sets it | example |
+|---|---|---|---|---|
+| `record_id` | all | str (uuid hex) | writer | `"5b0c9e..."` |
+| `kind` | all | `op` / `intent` / `outcome` / `refusal` | writer | `"intent"` |
+| `ts` | all | str, ISO 8601 UTC, time of writing | writer | `"2026-11-30T15:02:11Z"` |
+| `call_id` | all | str (uuid hex), one per logical operation; null only when a send had no context | entry point | `"a41f..."` |
+| `parent_call_id` | op | str or null: the enclosing operation, or for a harvest the submission | entry point | `"77c2..."` |
+| `attempt_id` | intent, outcome, send-time refusal | str (uuid hex) | recording transport | `"e90d..."` |
+| `request_index` | intent, outcome | int, position in the batch (0 for `chat`) | service request loop | `17` |
+| `attempt` | intent | int, 1-based sends for this request, SDK resends and redirect hops included | recording transport | `3` |
+| `entry_point` | op | str | entry point | `"batch_chat"`, `"harvest_batch_chat"`, `"balance"`, `"build"` |
+| `launch_point` | op | str | today's logic (`usage_callback.py:129-136`) | `"evals.run_judge"` |
+| `route` | op, intent | str, provider value | registry | `"openrouter"` |
+| `model` | intent | str, the model the request names after every override | built request parameters | `"z-ai/glm-5"` |
+| `destination_host` | intent | str, from the actual request URL of this hop | recording transport | `"openrouter.ai"`, `"in-process"` |
+| `processors` | intent | list of jurisdictions that may read or store the payload, or `["unknown"]` | section 6, rule 2 | `["us"]` |
+| `retention` | intent | `none` / `retains` / `unknown` | section 6, rule 2 | `"none"` |
+| `facts_source` | intent | `registry` / `declared` / `observed` | section 6, rule 2 | `"declared"` |
+| `data_class` | op | `personal` / `nonpersonal` / `public` / `synthetic` / `control` | caller declares; resolved per section 7 | `"public"` |
+| `class_source` | op | `call` / `service` / `process` / `fallback` / `library` | resolver | `"call"` |
+| `residency_need` | op | list of jurisdictions or null | caller declares | `["us"]` |
+| `coverage` | op, intent | `observed` / `unobserved` / `external` (section 8) | recording boundary | `"observed"` |
+| `bytes_attempted` | intent | int or null: request body length when known before sending | recording transport | `18234` |
+| `bytes_sent` | outcome | int or null: the body length once a response arrived; 0 if no connection opened; null when not established | recording transport | `18234` |
+| `outcome` | outcome, refusal | `ok` / `error` / `timeout` / `rate_limited` / `cancelled` / `refused` | transport or decision point | `"rate_limited"` |
+| `error_class` | outcome | str or null | recording transport | `"RemoteProtocolError"` |
+| `refusal_rule` | refusal, and outcome in observe mode | str or null (section 6) | decision point | `"prc_class"` |
+| `provider_batch_id` | op | str or null | batch submit and harvest | `"batch_68f..."` |
+| `is_test` | op | bool | caller (existing flag) | `false` |
 
-1. **Resolve the class.** The per-call `data_class=` keyword, else the service's `data_class` (factory keyword),
-   else the process's `LLM_UTILS_DEFAULT_DATA_CLASS`, else the fallback (section 6). Requests that carry no payload
-   (balance, probe, batch poll) are `control`.
-2. **Resolve the destination.** Jurisdiction from the route. At the wire, if the request host is not one the route
-   declares (its base URL, its Bedrock region endpoint, the configured local or SLURM endpoint), jurisdiction becomes
-   `unknown`. This catches an endpoint override from the environment or a redirect.
-3. **Self routes pass.** `self` (local, SLURM) is allowed for every class (`llm_model.py:67`). Go to rule 8.
-4. **PRC and personal: refuse** (`prc_personal`). The process opt-in does not lift it. This is the owner's rule on
-   mainland-China endpoints: judge the payload, not the project.
-5. **PRC without the process opt-in: refuse** (`prc_opt_in`). Today's rule, kept.
-6. **Unknown destination and personal: refuse** (`destination_unknown`). A declared `residency_need` that does not
-   contain the destination's jurisdiction: refuse (`residency`).
-7. **Recorder not writable, destination not self: refuse** (`record_unwritable`). Checked as "the file handle is
-   open and writable", which is cheap.
-8. **Spend cap admission** (today's `_spend.admit`): refuse (`spend_cap`).
-9. **Send.** After the attempt ends (in a `finally`), write its record.
+The field is `destination_host`, not `host`: the usage record already uses `host` for the literal `"api"`
+(`usage_callback.py:46`).
 
-Every refusal writes one record (`outcome=refused`, `bytes_sent=0`) before raising. Rules 4 and 5 raise
-`PRCEndpointNotAllowed`; rules 6 and 7 raise a new `DestinationRefused(PermissionError)`; rule 8 keeps
-`SpendCapExceededError`. The Claude API build-time refusal writes one record with `entry_point="build"` and rule
+**Where it is written.** A new module `llm_utils.disclosure` owns one append-only JSONL store per machine, at a fixed
+path the deployment provisions before any writer ships (question 6). The intent line is one `O_APPEND` write under a
+file lock, checked for a short write, and completed before the send starts (question 4 covers whether it is also
+flushed to disk). If the intent write fails, the send does not happen: the operation raises a local
+`RecordingUnavailable` error and prints one stderr line, and no record of that refusal can reach the same store. An
+outcome write that fails prints one stderr line and the call's result stands; its intent then reads as unknown. A
+consumer may add sinks with `add_disclosure_sink(fn)`; sinks are extra and can never replace the store. No usage
+hook or usage callback touches this channel, so no hook can make a send unrecorded.
+
+**Reading it.** `llm_utils.disclosure.read(since=...)` returns attempts with each intent paired to its outcome,
+unmatched intents marked unknown, and op lines attached. Consumers read through it rather than parsing the file.
+
+## 6. The decision rules
+
+The rules run twice. At admission, once per logical operation, with the facts known then (route, class, residency,
+process opt-in), so an obvious refusal sends nothing and reserves no spend. At the recording transport, once per
+physical send, with the real request (the effective model, the URL of this hop). A refusal at the transport is
+terminal for the whole operation: it is latched on the operation's context, every later send in that operation is
+refused without I/O, and the service re-raises the latched refusal instead of whatever the SDK wrapped it in. This
+stops an SDK from retrying a policy refusal as if it were a network fault.
+
+1. **Resolve the class** (section 7).
+2. **Resolve the effective destination, per send.** From the request actually built and the URL actually reached:
+   - the model the request names after `api_params` and per-call overrides, and its weights origin (a new registry
+     fact per weights family; an unregistered model id has origin `unknown`);
+   - the host of this hop, redirects included. A host the package knows (its own endpoint constants and registry)
+     takes that host's facts whatever route was asked for, so a redirect to a known mainland host is `prc`, not
+     `unknown`. Any other host is `unknown`;
+   - for Bedrock, the region the client actually calls and the profile type of the model id: an in-region id is that
+     region; a `us.` profile is the US region set; a `global.` profile is the region set the registry records from
+     AWS's documentation, and `unknown` until one is recorded (question 5);
+   - for content-reading intermediaries (OpenRouter), the intermediary plus the upstream hosts its account routing
+     permits, and the retention that routing guarantees. These are account facts the package cannot see, so they are
+     `unknown` unless the deployment declares them (`facts_source=declared`, question 9);
+   - `self` only as section 8 establishes it, never from a supplied URL alone.
+3. **Verified controls pass.** A library-defined, fixed-purpose, content-free operation (balance lookup, route probe,
+   AWS identity check, batch poll, result download or file delete by id) is recorded with class `control` and
+   allowed on every route, with or without the PRC opt-in, as today. "Verified" means the operation is one the library
+   defines, its URL path is fixed, and the only caller-controlled values in it are ids and keys; a request is never
+   `control` just because it has no body. Callers cannot declare `control`.
+4. **Self passes when established.** A destination section 8 establishes as self is allowed for every class, subject
+   to rule 7.
+5. **PRC processors.** If any processor is `prc`, the send is allowed only for `public` or `synthetic` payloads in a
+   process with the opt-in. A `personal` or `nonpersonal` payload is refused (`prc_class`) whatever the opt-in says;
+   a public payload without the opt-in is refused (`prc_opt_in`, today's rule).
+6. **Unknown processors** count as possibly PRC: refused for `personal` and `nonpersonal` (`destination_unknown`),
+   and allowed for `public` and `synthetic` only under the opt-in (`destination_unknown` otherwise). This keeps the
+   opt-in meaning what it means today: this process may talk to mainland hosts with public data.
+7. **Retention and residency.** A `personal` payload to Chinese-origin weights (or weights of unknown origin) needs
+   `retention=none` established; otherwise refused (`retention`). TypeSafe's existing personal-data check is the same
+   rule on that route and stays. A declared `residency_need` must contain every processor's jurisdiction; an
+   `unknown` processor fails it (`residency`).
+8. **Recording.** The intent write must succeed (section 5); otherwise `RecordingUnavailable`, nothing sent.
+9. **Spend** is admitted once per logical operation, at admission (today's `_spend.admit`, `spend_cap` on refusal),
+   never per send.
+10. **Send**, then write the outcome.
+
+Every refusal writes one `refusal` line before raising, except a recording refusal, which cannot. Rules 5 and 6
+raise `PRCEndpointNotAllowed`; rule 7 raises `RetentionPolicyError` for retention and a new
+`DestinationRefused(PermissionError)` for residency; rule 9 keeps `SpendCapExceededError`. The Claude API build-time
+refusal, in the factory and in the constructor, writes one `refusal` with `entry_point="build"` and rule
 `claude_api`.
 
-## 6. The undeclared-class default
+## 7. The data class
 
-Only rules 4 and 6 read the class. So the default matters only for PRC routes and unknown destinations; a US route
-behaves the same under every option.
+**Vocabulary.** `personal` (anything about a person), `nonpersonal` (private material the caller states holds no
+personal data; question 8), `public`, `synthetic`, and `control` (library operations only). The declaration covers the
+whole request: system message, images, tool definitions and arguments, and every item of a batch.
+
+**Resolution.** The per-call `data_class=` keyword, else the service's `data_class` (factory keyword), else the
+process's `LLM_UTILS_DEFAULT_DATA_CLASS`, else the undeclared default (below). A broader process or service default is
+for a launcher that builds every payload it sends from one class; a mixed workload declares each payload where it is
+assembled.
+
+**Omission is preserved.** Every wrapper passes "not declared" through as not declared; none turns omission into
+"not personal". `TypeSafeService.evaluate`, `aevaluate`, the judge backends' `evaluate` and `judge.evaluate` change
+`personal_data: bool = False` to an optional value whose omission means undeclared; `True` maps to `personal` and an
+explicit `False` to `nonpersonal`. `LLMBackend` passes the declaration to the service call it makes, and an
+`LLMBackend` built on a bare completion function records its operation as `external` (section 8).
+
+**Nesting.** The class lives in the operation's context, so it follows nested entry points, worker pools (the Claude
+and Google pools already copy context), `asyncio.to_thread`, tools and retries. An explicit declaration overrides a
+service or process default. Two explicit call-level declarations that differ in one chain are a conflict and raise
+before anything is sent; the more restrictive one is never taken silently. A batch carries the most restrictive class
+of its items; a caller with mixed items splits the batch or declares that class.
+
+**The undeclared default.** Only rules 5, 6 and 7 read the class, so the default matters for PRC routes, unknown
+destinations, and personal sends to Chinese-origin weights or to TypeSafe.
 
 | option | what the owner gains | what it costs him |
 |---|---|---|
-| A. undeclared counts as `personal` | The rule holds without anyone remembering it. | Safety: none lost. Time: each launcher that uses a PRC route adds one env line or keyword, once; until then its PRC calls are refused (loud, not silent). Attention: one review. Money: none. |
+| A. undeclared counts as `personal` | The rule holds without anyone remembering it. | Safety: none lost. Time: each launcher that sends to a PRC route, an undeclared OpenRouter account, or TypeSafe without a declaration adds one keyword or env line, once; until then those calls are refused (loud, not silent). Attention: one review. Money: none. |
 | B. undeclared counts as `public` | Nothing breaks. | Safety: the rule rests on caller memory, as today. A forgotten declaration sends personal data to a mainland endpoint. |
-| C. refuse every undeclared call, on every route | Every record carries a real declaration. | Time: every consumer and research repo edits every call site. Little added safety on US routes. |
+| C. refuse every undeclared call, on every route | Every record carries a real declaration. | Time: every consumer edits every call site. Little added safety on US routes. |
 | D. the PRC opt-in implies `public` | No new variable. | Safety: a project-level switch decides per-payload questions, which the rule forbids. |
 
-**Recommendation: A**, plus the process-level declaration `LLM_UTILS_DEFAULT_DATA_CLASS=public` for launchers whose
-whole workload is public (research evals, judge sweeps). Every record carries `class_source`, so an audit can count
-how many calls rode on a default rather than a call-level declaration. TypeSafe's `personal_data=False` default
-(`typesafe_service.py:284`) folds into the same rule: its keyword maps to `data_class`, undeclared means personal,
-and it stays allowed on its US route unless the zero-retention check refuses it.
+Recommendation: A (question 1). Every op line carries `class_source`, so an audit can count how many calls rode on a
+default rather than a call-level declaration.
 
-## 7. How every attempt, retry and refusal is covered
+## 8. Recording boundaries and coverage
 
-- **Every wire attempt.** The transport hook sits on the HTTP clients llm_utils builds: httpx2 event hooks on the
-  OpenAI sync and async clients, the SLURM client, TypeSafe, route probes and `_bearer_get`; the Anthropic client
-  given an httpx2 client built the same way; botocore's send events for Bedrock (event names unverified). Each SDK
-  resend is a separate request through the same client, so it gets its own record and `attempt` increments.
-- **Context.** The admission wrapper (today `_spend_guard`) sets a context variable with `call_id`, class, residency
-  need, entry point and launch point. Each service's per-request coroutine sets `request_index`. asyncio tasks and
-  `asyncio.to_thread` copy the context. A request that arrives with no context (a bare thread pool) is still
-  recorded and still decided: class `fallback`, a fresh `call_id`.
-- **Retries.** Rate-limited attempts write `outcome=rate_limited`; the retry is the next `attempt`. Nothing waits for
-  the final outcome. `_record_failure` keeps its current job (one usage row per failed call).
-- **Refusals.** Written at the decision point, before the raise, for every rule in section 5.
-- **Usage hooks.** Untouched and irrelevant: `set_usage_hook` and `set_usage_callback` keep their spend role, and the
-  disclosure channel is separate, so a hook can no longer make a call unrecorded.
-- **Batches.** The upload is one attempt whose bytes are the whole batch file, with the call's class. Status polls
-  and the harvest download are `control` attempts. Batch items have no wire attempts of their own.
-- **In-process local models.** One record per generation, `destination_host="in-process"`, `jurisdiction=self`,
-  `bytes_sent=0`.
-- **Google.** Whether the google-genai client accepts an injected HTTP client is unverified. If it does not, its
-  records are written in the service loop (`google_service.py:195-213`). Then SDK-internal resends on that route
-  stay invisible, and its `attempt` counts only llm_utils' own sends.
-- **Known gap.** A process killed mid-attempt loses that attempt's record. Refusals do not have this gap: they are
-  written before anything is sent. See question 4.
+One logical operation is opened at every public entry point: `chat`, `achat`, `batch_chat`,
+`batch_chat_with_logprobs`, `chat_structured`, `submit_batch_chat`, `harvest_batch_chat`, TypeSafe's `evaluate` and
+`aevaluate`, `get_account_status`, the route probes, and service construction where it can refuse. Today's
+`_spend_guard` becomes this admission wrapper and is applied to every one of these, which brings Claude's and Google's
+`chat` under the spend cap. A nested entry point joins the enclosing operation instead of opening a new one. A send
+that arrives with no context (a caller using an exposed SDK client directly) is still recorded and decided, with
+`call_id` null and class `fallback`; the transport never mints a fresh `call_id`, which would split retries and drop
+restrictions.
 
-## 8. Pairing with agent_manager's call ledger
+The recording transport wraps each transport invocation, not request and response event hooks: an event hook never
+fires its response half when a partial upload is reset, and a response that starts well can still fail while its
+stream is read. The wrapper writes the intent before the transport call, and writes the outcome when the call raises,
+is cancelled, or returns and its response stream is closed.
 
-The two records have different grains. The call ledger holds one row per logical call, written after retries,
-with attribution and cost (`agent_manager config/agent_manager.yaml:886-890`); it rejects unknown fields
-(`agent_manager src/agent_manager/fleet/ledger.py:58-64`) and already allows `status=refused` (`:910`). The
-disclosure record holds one row per wire attempt.
+| adapter | operations | boundary | coverage |
+|---|---|---|---|
+| OpenAI family (OpenAI, xAI, DeepSeek, Z.AI, Moonshot, OpenRouter, SLURM) | realtime, structured, files and batches | a wrapping transport on the HTTP client the package builds, for whichever HTTP library the installed SDK uses (the rule `_no_keepalive_async_http_client` already applies), sync batch client included | observed, SDK resends and redirects included |
+| Anthropic | realtime, streams, batches | a package-built HTTP client handed to the SDK (today the SDK builds its own) | observed |
+| Google | realtime, batches | package-built sync and async clients injected through the SDK's HTTP options (the installed SDK accepts both); the package builds with an API key, not the Vertex mutual-TLS path that ignores them | observed |
+| TypeSafe | evaluate | the package's own client | observed |
+| Bedrock | converse, batch | botocore's request events (event names unverified); region from the resolved endpoint | observed once the events are confirmed |
+| balance lookups, route probes, AWS identity check | control | the same wrapping transport, or botocore events | observed |
+| local in-process models | generation | the op line; one intent and outcome with `destination_host="in-process"`, no bytes | observed |
+| local model download from a model hub | secondary send (model id, token) | the hub client's transport, if it can be wrapped (unverified) | a stated gap until then |
+| provider-executed tools (web search, URL fetch at the provider) | forwarding by the provider | the provider's processor set must include the tool hops; otherwise `unknown` and rule 6 applies | hops `unobserved` |
+| SDK-run tools (the Google SDK's automatic function calling, MCP tool sessions) | caller code and secondary sends inside the SDK | the package turns automatic function calling off unless the caller enables it (whether it is on by default is unverified); a caller tool executor joins the operation's context | caller tool sends `external` |
+| providers registered with `register_provider`, `LLMBackend` on a bare function | anything | the op line from the admission wrapper; sends are observed only if built on the package's client factory (`llm_utils.disclosure.http_client()`) | `external` otherwise |
+| services a consumer layers on top (CLI-backed, subprocess) | anything | outside this package | a gap until that boundary writes records with the same field names |
+
+**Self-hosting.** A SLURM or local endpoint counts as `self` only when the deployment declares it: a list of
+self-hosted endpoints (hosts or networks) and the jurisdiction where that hardware sits, read from the environment.
+A URL a server manager returns that is not on the list is `unknown`, so a manager pointing at an outside host cannot
+make a personal request look self-hosted. A declared `residency_need` is checked against the declared placement.
+
+## 9. Batches
+
+A batch has two logical operations, possibly on different machines and days, joined by a persisted identity.
+
+- **Submit.** One op line. Its sends are separate attempts: for OpenAI the file upload (whose bytes are the whole
+  batch file) and the batch create; for Claude and Google the one inline create carrying every item. The op line
+  records the provider's batch id once the create returns.
+- **Harvest.** One op line whose `parent_call_id` is the submission's `call_id`, found by `provider_batch_id` in the
+  store; when the submission ran on another machine, the reader joins by `provider_batch_id` instead. Polls,
+  downloads and deletes are `control` attempts under the harvest.
+- **Cost.** Only usage records carry cost. Item usage records carry the harvest's `call_id` and the provider batch id;
+  attempts carry none, so joining item usage to wire attempts through the parent never duplicates cost.
+
+## 10. Pairing with the call ledger
+
+The disclosure store and a consumer's call ledger have different grains. The ledger (owned by a private consumer)
+holds one row per logical call with attribution and cost; the store holds attempts. They share one key.
 
 | field family | owner | where it lives |
 |---|---|---|
-| destination host, jurisdiction, class, class source, residency need, bytes, per-attempt outcome, refusal rule, retry identity | llm_utils | the disclosure file only |
-| repo, task, session, census launch point, cost, tokens, logical status | agent_manager | the call ledger only |
+| destination host, processors, retention, class, class source, residency need, bytes, per-attempt outcome, refusal rule, attempt identity | llm_utils | the disclosure store only |
+| repo, task, session, launch-point attribution, cost, tokens, logical status | the call ledger's owner | the call ledger only |
 | `call_id` | llm_utils mints it | both: the one join key |
 
-So the usage record gains one field, `call_id`, and the ledger gains one field, `disclosure_call_id`. agent_manager's
-status surface and `read_calls` join on it and read the disclosure file for the rest. A refused call also produces a
-usage record with `status=refused`, so the ledger counts it; the rule's name stays in the disclosure record only.
-This is narrower than t274's text, which lists all six field families for the ledger; see question 3. courier's
-joined view (the handoff's shape) reads disclosure files from llm_utils and, later, devices.
+The usage record gains `call_id`. The store is the one authoritative copy of each attempt and is enumerable per
+machine on its own, without starting from usage rows, because a process with no usage callback, or with a hook that
+replaces it, still writes attempts. The ledger owner's read surface presents the disclosure fields by joining,
+including attempts with no usage row and machines whose store could not be read. Whether the ledger also copies the
+fields is question 3. The joined estate check over this store and the other boundaries' records (device transfers,
+mail crossings) belongs to the owner's audit layer; those boundaries write their own records with the same field
+names.
 
-## 9. Migration in small steps
+## 11. Migration in small steps
 
-Each step lands alone. Tests run in CI after the push; none run locally (owner rule).
+Readers and the store come first, writers next, enforcement last. Consumers that track the main branch pick up
+intermediate commits on a dependency refresh; consumers that pin a version are exposed at their upgrade. Tests run in
+CI after the push; none run locally (owner rule).
 
-1. **Writer only.** Add `llm_utils.disclosure`: record builder, file writer, sink list. Nothing calls it.
-   Readback: an offline test writes one record to a temp file and reads back exactly the section 4 field set.
-2. **Context and declaration.** The admission wrapper mints `call_id` and sets the context; paid entry points and
-   the factory accept `data_class` and `residency_need`. One record per entry-point call, nothing refused.
-   Readback: a fake service call yields one record carrying the declared class and `class_source=call`.
-3. **Transport hooks.** Per-attempt records from each client. Readback: a stub transport answering 429, 429, 200
-   yields three records with one `call_id`, attempts 1 to 3, outcomes `rate_limited`, `rate_limited`, `ok`.
-4. **Refusal rules 4, 6, 7 and the default.** MAJOR release, because undeclared PRC calls in opted-in processes now
-   fail. Readback: a fake PRC route with an undeclared class raises, writes one `refused` record with rule
-   `prc_personal`, and the stub transport saw zero requests; a `self` route with `personal` passes.
-5. **Usage record `call_id`, CHANGELOG, release tag.** Readback: one call's usage record and its disclosure
-   records share `call_id`.
-6. **Consumers (outside this repo).** agent_manager t274 adds the join key and the reader; each launcher that uses
-   PRC routes sets `LLM_UTILS_DEFAULT_DATA_CLASS=public`; the deployment sets `LLM_UTILS_DISCLOSURE_LOG` to a
-   declared store. Readback: one scratchpad smoke script per consumer, never committed.
+1. **Schema and reader.** `llm_utils.disclosure` with the record schema, the reader and the store path rule; nothing
+   writes. Readback: an offline test reads a fixture with a matched pair, an unmatched intent and an op line, and gets
+   one attempt, one unknown attempt and the op.
+2. **Consumers and store (outside this repo).** The deployment provisions and declares each machine's store; the call
+   ledger's owner ships a reader that accepts `call_id` and joins the store, and hook adapters that pass `call_id`
+   through. Readback: the consumer's scratchpad smoke script, never committed.
+3. **Writers, observe mode.** The admission wrapper on every entry point, the recording transports, intent and
+   outcome lines, op lines, batch identity, `call_id` on the usage record. No new refusal: where a rule would refuse,
+   the outcome line carries `refusal_rule` and the send proceeds; a failed intent write warns. Spend stays as today.
+   Readback: a stub transport answering 429, 429, 200 yields three attempts with one `call_id`, attempts 1 to 3,
+   outcomes `rate_limited`, `rate_limited`, `ok`; a stub that resets mid-upload yields an attempt with outcome `error`
+   and `bytes_sent` null.
+4. **Declarations.** `data_class` and `residency_need` keywords, the optional `personal_data` through TypeSafe and the
+   judge layer, conflict detection, the self and account-fact declarations. The callers that observe mode shows would
+   be refused declare their classes, and the deployment declares its self endpoints and account facts. Readback: a
+   judge call with `personal_data=True` on a fake PRC route yields an op line with class `personal` and
+   `class_source=call`.
+5. **Enforcement, MAJOR release.** The rules of section 6 refuse; the recorder rule refuses; every entry point is under
+   the spend cap. Affected: undeclared calls to PRC routes in opted-in processes, undeclared TypeSafe calls, personal
+   calls through an undeclared OpenRouter account or a `global.` Bedrock profile without a recorded region set,
+   self-hosted endpoints not declared, and any non-self send on a machine whose store is not writable. Balance polls
+   to PRC routes keep working without the opt-in. Readbacks: a fake PRC route with an undeclared class raises, writes
+   one `refusal` with rule `prc_class`, and the stub transport saw zero requests; a balance lookup on a PRC route
+   without the opt-in passes and writes a `control` attempt; an unwritable store raises `RecordingUnavailable` with
+   zero requests.
+6. **CHANGELOG and release tag.**
 
-## 10. Open questions for the owner
+## 12. Open questions for the owner
 
-1. **Undeclared default.** Recommendation: personal (option A), with the process-level declaration.
-2. **Recorder unwritable.** Refuse every non-self send (rule 7), or send with a warning? Recommendation: refuse. A
-   full disk then stops API calls, but no send goes unrecorded.
-3. **Ledger shape.** One join key (`disclosure_call_id`) or all six field families copied into the ledger as t274
-   says? Recommendation: the join key. The grains differ, and copies would be a second truth.
-4. **Crash gap.** Add a pre-send intent line, making two lines per attempt? Recommendation: not now; one line per
-   attempt, and revisit if an audit finds sends with no record.
-5. **Bedrock global inference profiles.** Rows with a `global.` id (for example the Fable 5.2 Bedrock row) may be
-   served from any commercial AWS region (unverified), yet the registry marks every Bedrock row `us`.
-   Recommendation: a fourth jurisdiction value `multi` for those rows, refused for a `["us"]` residency need and
-   allowed for personal data (it is not PRC).
-6. **Record file home.** Recommendation: the environment variable with the XDG default; the owner's deployment
-   points it at a store its data layer declares.
-7. **Content-free requests.** Record balance lookups, probes and polls as `control`? Recommendation: yes; they still
-   reveal which accounts talk to which hosts, and they are cheap.
-8. **Class vocabulary.** Start with `personal`, `public`, `synthetic`, `control`? Recommendation: yes; add a class
-   (for example third-party confidential) only on a named need.
+1. **Undeclared default.** Recommendation: personal (option A). A broader process default only for a launcher that
+   builds every payload from one class. Gain: the mainland rule holds without memory. Cost: a few launchers add one
+   declaration each, and are refused loudly until they do.
+2. **Recorder unwritable.** Refuse every non-self send when the intent line cannot be written, or send with a
+   warning? Recommendation: refuse. Gain: no send ever leaves without a line. Cost: a full disk or a missing store
+   stops API calls on that machine until fixed.
+3. **Ledger shape.** The ledger joins the store through `call_id` in its read surface, or copies the disclosure field
+   families into its own rows? Recommendation: join. Gain: one authoritative copy per attempt, no second truth to
+   reconcile, attempts without usage rows still visible. Cost: the read surface must read the store, and report a
+   machine whose store it cannot read.
+4. **Crash gap.** Recommendation changed: write the intent before the send (the design above). The remaining choice is
+   its durability: a completed write, which survives a process crash, or a flush to disk per send, which also
+   survives power loss. Recommendation: completed write. Gain: no disk flush on the hot path of a thousand-request
+   batch. Cost: a power loss can lose the last lines, which the unmatched-intent rule cannot show.
+5. **Bedrock `global.` inference profiles.** Recommendation changed: record in the registry the region set AWS
+   documents for each `global.` profile and evaluate sends against it; until that is recorded, the profile's
+   processors are `unknown`, so personal and residency-bound sends to it are refused. The earlier `multi` value is
+   dropped: it settled nothing. Gain: no personal send rests on an unverified region claim. Cost: one documentation
+   read per profile, and the Fable 5.2 Bedrock row is refused for personal payloads until it is done.
+6. **Store home.** Recommendation changed: one fixed per-machine path (the XDG state default) that the deployment
+   provisions and declares as a store before any writer ships; the environment override is honored only for tests.
+   Gain: a reader can always find every machine's attempts. Cost: a process cannot choose its own store.
+7. **Content-free requests.** Recommendation changed in part: record verified library controls as `control`, and keep
+   today's exemption that lets balance monitors run without the PRC opt-in. Gain: the record shows which accounts talk
+   to which hosts, and no monitor breaks. Cost: a few extra lines per poll.
+8. **Class vocabulary.** Recommendation changed: start with `personal`, `nonpersonal`, `public`, `synthetic` and
+   library-only `control`. Existing callers already state "not personal" about private material that is not public;
+   `nonpersonal` lets that stay truthful, and it is refused on mainland and unknown destinations. Gain: no caller has
+   to call private material public. Cost: one more value to explain.
+9. **Account facts (new).** OpenRouter's upstream hosts and retention depend on the account's routing policy, which
+   the package cannot read. May the deployment declare them (for example "zero-retention routing on, mainland
+   providers excluded"), with records marked `facts_source=declared`? Recommendation: yes, one declaration per
+   account in the deployment's environment. Gain: the US non-retaining route for Chinese-origin weights keeps working
+   for personal payloads. Cost: the package trusts a statement it cannot check; a wrong declaration is the operator's
+   error, visible in every record that relied on it.
 
-## 11. Deliberately not built
+## 13. Deliberately not built
 
 - Nothing in this change: no code, config, test or CHANGELOG edit.
 - No content, no content hash, no headers, no keys in any record.
 - No payload classifier. The class is declared by the caller; judging the payload stays the caller's job.
 - No OpenTelemetry exporter, no proxy or gateway, no third-party logging service.
 - No change to SDK retry counts. Recording makes SDK resends visible; whether to turn them off is a separate choice.
-- No retention, rotation or archive for the file; that is the deployment's data lifecycle.
-- No coverage of calls made outside this package (`claude -p`, devices transfers, courier); those boundaries write
-  their own records with the same field names.
-- No joined view; that is courier's.
+- No retention, rotation or archive for the store; that is the deployment's data lifecycle.
+- No records for sends made outside this package; those boundaries write their own with the same field names.
+- No joined estate view; that is the owner's audit layer.
+
+## 14. Unverified points carried into the build
+
+- Botocore's event names for Bedrock request and response.
+- Whether the Google SDK enables automatic function calling by default when tools are passed.
+- Whether a model hub client's transport can be wrapped.
+- The region set behind each `global.` Bedrock profile.
+- Every survey claim in section 3.
+
+## 15. Review record
+
+A code review of the first draft (commit 55cd9bd) raised nine findings, citation corrections and a rollout
+correction. Each was checked against the code before a verdict.
+
+1. Destination host does not establish processor or retention: accepted. Section 6 rule 2 (effective model, redirect
+   hops against known hosts, Bedrock region and profile, intermediaries, account facts), rules 6 and 7, question 5
+   rewritten (`multi` dropped), question 9 added.
+2. Class lost through wrappers: accepted. Section 7 (omission preserved, explicit personal survives nesting,
+   conflicts raise, `control` library-only, whole-request declaration, batch most-restrictive), question 8 revised.
+3. Writable handle does not guarantee a record: accepted. Section 5 (intent before I/O, outcome under the same
+   `attempt_id`, unmatched means unknown, `RecordingUnavailable`), section 6 rule 8, questions 2 and 4 revised.
+4. Admission wrapper misses entry points and could reserve spend twice: accepted. Section 8 (one operation at every
+   public entry point, Claude and Google `chat` included, no fresh id at the transport), section 6 rule 9 (spend once).
+5. Event hooks cannot establish outcomes or bytes: accepted. Section 8 (wrapped transport invocation and stream
+   lifecycle, Google client injection confirmed, service-loop fallback removed), section 6 (refusals latched and
+   terminal), section 5 (`bytes_sent` may be null).
+6. Pluggable services and secondary destinations escape: accepted. Section 8 coverage table (registered providers,
+   bare-function backends, SDK tools, provider tools, model downloads, consumer-layered services as stated gaps).
+7. `self` trusted from configuration; controls refused: accepted. Section 8 "Self-hosting" (declared endpoints and
+   placement), section 6 rule 3 (verified controls keep today's exemption), question 7 revised.
+8. Batch identities differ: accepted. Section 9 (submit and harvest operations joined by `provider_batch_id`, cost
+   only in usage records), section 7 (most restrictive item).
+9. Ledger join drops records: accepted. Section 10 (store enumerable on its own, read surface shows attempts without
+   usage rows and unreadable machines, joined check assigned to the audit layer), section 11 (readers first),
+   question 3 revised. Whether the ledger also copies fields stays the owner's question 3.
+- Citation corrections: accepted after checking each. Section 2 rewritten: retries leave a warning and no durable
+  usage row; the PRC gate covers only guarded entry points; several personal-data keywords exist; the exception's
+  export line; the constructor's Claude gate; batch polls go through the SDKs; TypeSafe's retention refusal applies
+  on a US route (section 7's option table). The joined view was assigned to the wrong owner in the first draft;
+  section 10 corrects it. Cross-repo citations moved to the private consumer record.
+- Rollout correction: accepted. Section 11 reordered: schema and reader, consumers and store, writers in observe
+  mode, declarations, enforcement.
