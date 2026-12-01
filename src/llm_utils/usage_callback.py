@@ -112,18 +112,22 @@ def caller() -> tuple[Optional[str], Optional[str]]:
 def report(service: Any, input_tokens: int, output_tokens: int,
            cost: float, *, is_test: bool = False,
            label: Optional[str] = None, status: str = STATUS_OK,
-           error_class: Optional[str] = None) -> Optional[dict]:
+           error_class: Optional[str] = None, model: Any = None) -> Optional[dict]:
     """Hand one call's record to the registered callback; return the record,
     or None when no callback is registered or reporting failed. Never raises.
 
     A completed call is ``status="ok"``; a failed one passes ``status``
-    ("error" | "timeout") and ``error_class`` with zero tokens and cost."""
+    ("error" | "timeout") and ``error_class`` with zero tokens and cost (a
+    billed call whose reply was unusable keeps its tokens and cost). ``model``
+    is the row that produced the call when it is not the service's own (a
+    harvested batch item)."""
     global _warned
     callback = _callback
     if callback is None:
         return None
     try:
-        model = getattr(service, "model", None)
+        if model is None:
+            model = getattr(service, "model", None)
         model_id = getattr(model, "model_id", None) or (str(model) if model is not None else None)
         purpose = label if label is not None else getattr(service, "usage_label", None)
         explicit = getattr(service, "launch_point", None)

@@ -49,6 +49,15 @@ slurm_cluster:
   # never fast completions; check coverage on held-out long requests and
   # include representative prompt lengths and server load before tightening.
   queue_prefill_seconds: 300.0
+  # Hosts whose vLLM endpoints are self-served (your own cluster), so a call
+  # declared to carry personal data (personal_data=True) may go to them. An
+  # endpoint the server manager returns is admitted for personal data only
+  # when its host is loopback or listed here; anything else is refused before
+  # the request is sent. Empty by default: list hosts in the project's
+  # llm_utils.yaml (never in this public file). Tuning path: add a host when
+  # a personal-data run is refused with "SLURM endpoint ... is not
+  # self-served" and that host is one your device layer runs.
+  self_served_hosts: []
 
 spend_cap:
   # US dollars of paid API spend one process may make (the "run"); null = no

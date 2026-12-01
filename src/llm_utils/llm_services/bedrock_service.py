@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 from ..base_llm_service import (
     BaseLLMService, _backoff_seconds, is_account_fatal_error, is_rate_limit_error,
-    make_mechanism_error, redact_secrets, text_or_empty_output,
+    make_mechanism_error, redact_secrets, same_endpoint, text_or_empty_output,
 )
 from ..exceptions import FatalModelError, InvalidCredentialError
 from ..llm_model import LLMModel
@@ -120,6 +120,23 @@ class BedrockService(BaseLLMService):
             "Initialized Bedrock service for %s (region=%s, profile=%s)",
             model.model_id, self.region, self.aws_profile or "default-chain",
         )
+
+    def _resolved_destination(self, call_kwargs: dict):
+        """``"us"`` when the client sends to the standard bedrock-runtime
+        endpoint of a US region and the model id is not a global
+        cross-region profile (which may run outside the US); else
+        unresolved."""
+        meta = getattr(self._client, "meta", None)
+        region = getattr(meta, "region_name", None) or ""
+        endpoint = getattr(meta, "endpoint_url", None) or ""
+        if not region.startswith("us-"):
+            return None, f"Bedrock region {region!r} is not a US region"
+        expected = f"https://bedrock-runtime.{region}.amazonaws.com"
+        if not same_endpoint(endpoint, expected):
+            return None, f"Bedrock endpoint {endpoint!r} is not {expected!r}"
+        if str(self.model.model_id).startswith("global."):
+            return None, "a global inference profile may run outside the US"
+        return "us", f"bedrock-runtime in {region}"
 
     # ------------------------------------------------------------------
     # Message formatting — Bedrock `converse` shape

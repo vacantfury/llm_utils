@@ -173,9 +173,9 @@ class FakeService(BaseLLMService):
 
     # -- accounting: never the default usage callback -----------------------
 
-    def _record_usage(self, input_tokens, output_tokens, cost, is_test):
+    def _record_usage(self, input_tokens, output_tokens, cost, is_test, **outcome):
         if BaseLLMService._usage_hook is not None:
-            return super()._record_usage(input_tokens, output_tokens, cost, is_test)
+            return super()._record_usage(input_tokens, output_tokens, cost, is_test, **outcome)
         self.total_usage.record(input_tokens, output_tokens, cost)
         if not is_test:
             self.algorithm_usage.record(input_tokens, output_tokens, cost)

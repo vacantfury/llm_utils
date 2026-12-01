@@ -18,8 +18,10 @@ the cost as unknown instead of zero.
   calls a caller-supplied ``complete(prompt) -> str`` (or ``-> (str,
   cost_usd)``) and reads the first JSON object of the reply. That is how a
   consumer runs a model through its own runner: this package never imports a
-  runner. Personal data is the caller's policy for LLM backends: the
-  ``personal_data`` flag is accepted and not acted on here.
+  runner. With a service, ``personal_data=True`` is passed to the service,
+  whose guard refuses it unless the request's destination is confirmed as
+  the row's registered endpoint (``RetentionPolicyError``). A caller-supplied
+  ``complete`` is the caller's own transport: the flag is not acted on there.
 """
 from __future__ import annotations
 
@@ -159,8 +161,9 @@ def _distribution(name: str, value: Any, keys: Tuple[str, ...],
     """Clamp and renormalize one per-option (or per-level) distribution.
     An option (or level) the reply leaves out reads as zero only when the
     given probabilities already account for the whole distribution (they sum
-    to 1 or more); otherwise the missing mass is unknown and the reply is
-    refused, rather than renormalized into confidence it never stated."""
+    to 1); otherwise (less, or more, than 1) the missing options' mass is
+    unknown and the reply is refused, rather than renormalized into
+    confidence it never stated."""
     if not isinstance(value, Mapping):
         raise ValueError(f"question {name!r}: expected an object of probabilities")
     raw: Dict[str, float] = {k: 0.0 for k in keys}
@@ -174,7 +177,7 @@ def _distribution(name: str, value: Any, keys: Tuple[str, ...],
             given.add(k)
     total = sum(raw.values())
     missing = [k for k in keys if k not in given]
-    if missing and total < 1.0 - 1e-6:
+    if missing and abs(total - 1.0) > 1e-6:
         raise ValueError(f"question {name!r}: no probability for {missing} and the "
                          f"given ones sum to {total:g}, not 1")
     if total <= 0.0:
@@ -259,8 +262,8 @@ class _UsageTap:
         self._local = threading.local()
         original = service._record_usage
 
-        def tapped(input_tokens, output_tokens, cost, is_test):
-            original(input_tokens, output_tokens, cost, is_test)
+        def tapped(input_tokens, output_tokens, cost, is_test, **outcome):
+            original(input_tokens, output_tokens, cost, is_test, **outcome)
             acc = getattr(self._local, "acc", None)
             if acc is not None:
                 acc[0] += input_tokens
@@ -281,7 +284,9 @@ class _UsageTap:
 
 # Bump when render_prompt or the answer reading changes what a model is asked:
 # cached LLM answers are keyed by it, so old answers are asked again.
-PROMPT_VERSION = 1
+# 2: a sparse distribution summing to anything but 1 is refused, so answers
+# version 1 accepted are asked again.
+PROMPT_VERSION = 2
 
 
 class LLMBackend:
@@ -327,14 +332,20 @@ class LLMBackend:
                 self._schemas[key] = _structured_schema(qset)
             return self._schemas[key]
 
-    def _ask_service(self, prompt: str, qset: QuestionSet) -> Mapping[str, Any]:
+    def _ask_service(self, prompt: str, qset: QuestionSet,
+                     personal_data: bool = False) -> Mapping[str, Any]:
+        # The declaration reaches the service, whose guard refuses personal
+        # data unless the request's destination is confirmed (passed only
+        # when set, so a duck-typed service without the keyword still works
+        # for other data and fails closed for personal data).
+        declared = {"personal_data": True} if personal_data else {}
         if self._structured:
-            parsed = self._service.chat_structured(prompt, self._schema(qset))
+            parsed = self._service.chat_structured(prompt, self._schema(qset), **declared)
             if parsed is None:
                 raise ValueError("structured output failed validation (no parsed answer)")
             return parsed.model_dump(by_alias=True)
         from ..base_llm_service import is_mechanism_error, strip_mechanism_error
-        reply = self._service.chat(prompt)
+        reply = self._service.chat(prompt, **declared)
         if is_mechanism_error(reply):
             raise RuntimeError(f"{self.name}: {strip_mechanism_error(reply)}")
         return first_json_object(reply)
@@ -349,7 +360,7 @@ class LLMBackend:
             if self._tap is not None:
                 self._tap.start()
             try:
-                reply = self._ask_service(prompt, qset)
+                reply = self._ask_service(prompt, qset, personal_data)
             finally:
                 if self._tap is not None:
                     in_tok, out_tok, cost = self._tap.stop()

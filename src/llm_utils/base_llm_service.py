@@ -9,6 +9,7 @@ trio (``submit_batch_chat`` / ``batch_chat_status`` / ``harvest_batch_chat``)
 """
 
 import asyncio
+import contextvars
 import functools
 import inspect
 import random
@@ -359,6 +360,11 @@ _EST_CHARS_PER_TOKEN = 4             # rough text-token estimate
 _EST_IMAGE_TOKENS = 1000             # flat per-image token estimate
 
 
+def _est_tokens(text: Optional[str]) -> int:
+    """Estimated tokens of a text: chars/4."""
+    return len(text or "") // _EST_CHARS_PER_TOKEN
+
+
 _CONVERSATION_ENTRY_POINTS = frozenset({
     "batch_chat", "batch_chat_with_logprobs", "submit_batch_chat"})
 
@@ -391,6 +397,91 @@ def require_row_provider(service: Any, model: Any) -> None:
             f"(LLMServiceFactory.create(model)). Nothing was sent.")
 
 
+# ---------------------------------------------------------------------------
+# Personal data: admission bound to the effective destination
+# ---------------------------------------------------------------------------
+# A paid entry point called with ``personal_data=True`` declares that the
+# request carries personal data. It is admitted only when the guard resolves
+# where the request would actually go (the client's real base URL, the
+# Bedrock region and endpoint, the SLURM endpoint, an http base_url in
+# api_params) AND that destination is the one the model row registers, under
+# a jurisdiction that may receive personal data. A destination the guard
+# cannot resolve is refused. Requests without the declaration are unchanged.
+
+# Jurisdictions a declared-personal request may go to ("prc" never may).
+PERSONAL_DATA_JURISDICTIONS = frozenset({"us", "self"})
+
+# The declaration of the guarded call in progress (nested seam calls and the
+# SLURM endpoint check read it).
+_personal_data: contextvars.ContextVar = contextvars.ContextVar(
+    "llm_utils_personal_data", default=False)
+
+
+def personal_data_declared() -> bool:
+    """Whether the guarded call in progress declared personal data."""
+    return bool(_personal_data.get())
+
+
+def same_endpoint(actual: Any, registered: str) -> bool:
+    """Whether two base URLs name the same endpoint: scheme, host, port and
+    path equal after lowercasing the host and dropping a trailing slash."""
+    from urllib.parse import urlsplit
+    try:
+        a, r = urlsplit(str(actual)), urlsplit(str(registered))
+    except ValueError:
+        return False
+    return (a.scheme.lower() == r.scheme.lower()
+            and (a.hostname or "").lower() == (r.hostname or "").lower()
+            and a.port == r.port
+            and a.path.rstrip("/") == r.path.rstrip("/"))
+
+
+def require_personal_data_destination(service: Any, call_kwargs: dict) -> None:
+    """Refuse (``RetentionPolicyError``, before anything is sent) a request
+    declared to carry personal data unless its resolved destination is the
+    endpoint the model row registers, under a jurisdiction that may receive
+    personal data."""
+    from .exceptions import RetentionPolicyError
+    model = getattr(service, "model", None)
+    row = getattr(model, "jurisdiction", None)
+    where = f"{type(service).__name__} ({getattr(model, 'model_id', model)})"
+    if row not in PERSONAL_DATA_JURISDICTIONS:
+        raise RetentionPolicyError(
+            f"{where}: personal data never goes to a {row!r}-jurisdiction route; "
+            "use the model's US route (LLMModel.us_route). Nothing was sent.")
+    try:
+        dest, detail = service._resolved_destination(call_kwargs)
+    except Exception as e:  # noqa: BLE001 (an unreadable destination is unresolved)
+        dest, detail = None, f"destination unreadable ({type(e).__name__})"
+    if dest is None:
+        raise RetentionPolicyError(
+            f"{where}: personal data refused, the destination could not be "
+            f"confirmed as the registered endpoint ({detail}). Nothing was sent.")
+    if dest != row:
+        raise RetentionPolicyError(
+            f"{where}: personal data refused, the destination is {dest!r} while "
+            f"the row registers {row!r} ({detail}). Nothing was sent.")
+
+
+# api_params keys that steer an aggregator's downstream host or model; the
+# guard cannot judge where such a request lands.
+_ROUTING_PARAMS = ("provider", "models", "route")
+
+
+def routing_params_present(*param_dicts: Any) -> Optional[str]:
+    """The first routing key found in the given api_params dicts (top level
+    or inside ``extra_body``), else None."""
+    for params in param_dicts:
+        if not isinstance(params, dict):
+            continue
+        for scope in (params, params.get("extra_body")):
+            if isinstance(scope, dict):
+                for key in _ROUTING_PARAMS:
+                    if key in scope:
+                        return key
+    return None
+
+
 def require_unique_ids(conversations: Any) -> None:
     """Refuse a job whose conversation ids repeat, before anything is sent:
     results are matched back by id, so a repeated id would give every one of
@@ -412,18 +503,43 @@ def _spend_guard(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
     nothing. Nested guarded calls on the same thread (``chat`` ->
     ``batch_chat``, an override calling ``super()``) are admitted once.
     """
+    # A method that takes ``personal_data`` itself (TypeSafe ``evaluate``)
+    # receives it; for every other entry point the guard consumes it.
+    try:
+        takes_personal = "personal_data" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        takes_personal = False
+
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
         require_prc_allowed(getattr(self, "model", None))   # mainland endpoints are opt-in per process
         require_prc_allowed(_Transport(type(self)))          # ... judged by where this class sends, too
-        if _spend.in_guard() or not self._spend_capped():
-            return fn(self, *args, **kwargs)
+        declared = (kwargs.get("personal_data") if takes_personal
+                    else kwargs.pop("personal_data", False))
+        # Any truthy declaration counts (a text "false" fails closed), and a
+        # nested call inherits the outer call's declaration.
+        personal = bool(declared) or personal_data_declared()
         if name in _CONVERSATION_ENTRY_POINTS:
             # A generator would be consumed by the estimate before the call.
             if args and not isinstance(args[0], (list, tuple)):
                 args = (list(args[0]),) + args[1:]
             elif "conversations" in kwargs and not isinstance(kwargs["conversations"], (list, tuple)):
                 kwargs["conversations"] = list(kwargs["conversations"])
+        if name == "submit_batch_chat":
+            # Results come back by id: a repeated id is refused before upload.
+            require_unique_ids(args[0] if args else kwargs.get("conversations", []))
+        if personal:
+            require_personal_data_destination(self, kwargs)
+        token = _personal_data.set(True) if personal else None
+        try:
+            return _admitted_call(self, args, kwargs)
+        finally:
+            if token is not None:
+                _personal_data.reset(token)
+
+    def _admitted_call(self, args, kwargs):
+        if _spend.in_guard() or not self._spend_capped():
+            return fn(self, *args, **kwargs)
         if name == "harvest_batch_chat":
             with _spend.guarded():
                 out = fn(self, *args, **kwargs)
@@ -576,19 +692,35 @@ class BaseLLMService(ABC):
 
     def _record_usage(
         self, input_tokens: int, output_tokens: int, cost: float, is_test: bool,
+        *, model: Any = None, status: Optional[str] = None,
+        error_class: Optional[str] = None,
     ) -> None:
+        """Record ONE billed call. ``model`` is the row that produced it (a
+        harvested batch item can name another row than this service's; None
+        = this service's row). ``status``/``error_class`` mark a billed call
+        whose reply was unusable (e.g. no choices): its tokens and cost are
+        recorded like any billed call, with status "error"; a hook that does
+        not declare those keywords receives the plain usage call."""
         self.total_usage.record(input_tokens, output_tokens, cost)
         if self._spend_capped():
             _spend.record(cost)
         if not is_test:
             self.algorithm_usage.record(input_tokens, output_tokens, cost)
-        if BaseLLMService._usage_hook is not None:
+        row = model if model is not None else getattr(self, "model", None)
+        outcome = {}
+        if status is not None and status != _usage_callback.STATUS_OK:
+            outcome = {"status": status, "error_class": error_class}
+        hook = BaseLLMService._usage_hook
+        if hook is not None:
+            if outcome:
+                try:
+                    if not BaseLLMService._hook_takes_failures(hook):
+                        outcome = {}
+                except Exception:  # noqa: BLE001 (an unreadable shape = the old shape)
+                    outcome = {}
             try:
-                BaseLLMService._usage_hook(
-                    getattr(self, "model", None),
-                    input_tokens, output_tokens, cost,
-                    is_test=is_test, label=self.usage_label,
-                )
+                hook(row, input_tokens, output_tokens, cost,
+                     is_test=is_test, label=self.usage_label, **outcome)
             except Exception as e:  # noqa: BLE001 — accounting never kills a call
                 if not BaseLLMService._usage_hook_warned:
                     BaseLLMService._usage_hook_warned = True
@@ -597,7 +729,8 @@ class BaseLLMService(ABC):
                         f"calls proceed unrecorded this process")
         else:
             _usage_callback.report(self, input_tokens, output_tokens, cost,
-                                   is_test=is_test, label=self.usage_label)
+                                   is_test=is_test, label=self.usage_label,
+                                   model=model, **outcome)
 
     @classmethod
     def _hook_takes_failures(cls, hook: Callable[..., None]) -> bool:
@@ -748,30 +881,58 @@ class BaseLLMService(ABC):
             returned_id == m.model_id or returned_id.startswith(m.model_id + "-"))]
         return max(matches, key=lambda m: len(m.model_id)) if matches else self.model
 
-    # A batch's outcome rows are recorded once per run (``llm_utils.spend``
-    # holds the claims, keyed by service name and batch id): every instance
-    # and thread asks the same registry, so two harvests record it once.
+    # A batch's outcome rows are recorded once per run, ITEM by item
+    # (``llm_utils.spend`` holds the claims, keyed by service name, batch id
+    # and item id): every instance and thread asks the same registry, so a
+    # retried, repeated or recovering harvest records each item exactly once,
+    # and records the items an earlier failed attempt did not reach.
 
-    def _batch_key(self, batch_id: str) -> tuple:
-        return (getattr(self, "SERVICE_NAME", type(self).__name__), str(batch_id))
+    def _batch_item_key(self, batch_id: str, item: Any) -> tuple:
+        return (getattr(self, "SERVICE_NAME", type(self).__name__), str(batch_id),
+                repr(item))
 
-    def _claim_batch_record(self, batch_id: str) -> bool:
-        """True for the one caller this run that records this batch's outcome
-        rows; False when another harvest already claimed it."""
-        return _spend.claim_batch_record(self._batch_key(batch_id))
-
-    def _release_batch_record(self, batch_id: str) -> None:
-        """Give a claim back when the harvest failed before recording."""
-        _spend.release_batch_record(self._batch_key(batch_id))
+    def _claim_batch_item(self, batch_id: str, item: Any) -> bool:
+        """True for the one caller this run that records this batch item's
+        outcome row; False when it was already recorded. ``item`` is the
+        item's id (or a stable stand-in such as ``("missing", n)``)."""
+        return _spend.claim_batch_record(self._batch_item_key(batch_id, item))
 
     def _hold_running_batch(self, batch_id: str) -> None:
-        """A blocking batch gave up waiting while the provider keeps running
-        it: move this call's spend reservation onto the batch id (as
-        ``submit_batch_chat`` does), so the cap keeps counting it until
-        ``harvest_batch_chat`` settles it."""
+        """A blocking batch was accepted by the provider: move this call's
+        spend reservation onto the batch id (as ``submit_batch_chat`` does),
+        so the cap keeps counting it whatever happens next (a status read
+        that fails, the polling deadline) until a harvest settles it. Called
+        right after submission."""
         hold = _spend._current.get()
-        if hold is not None and hold.remaining > 0:
-            _spend.commit_batch(batch_id, hold.remaining * self.BATCH_COST_DISCOUNT)
+        if hold is not None:
+            _spend.transfer_to_batch(hold, batch_id, self.BATCH_COST_DISCOUNT)
+
+    def _settle_running_batch(self, batch_id: str) -> None:
+        """The blocking path harvested its own batch: its real cost is
+        recorded, so drop the estimate held on the batch id."""
+        _spend.settle_batch(batch_id)
+
+    def _check_model_override(self, *param_dicts: Any) -> None:
+        """Refuse a request whose api_params replace the row's model (top
+        level or inside ``extra_body``): usage is priced and labeled as the
+        row, so another model would be misstated. Nothing is sent."""
+        own = getattr(self.model, "model_id", None)
+        for params in param_dicts:
+            if not isinstance(params, dict):
+                continue
+            for scope in (params, params.get("extra_body")):
+                if isinstance(scope, dict) and "model" in scope and scope["model"] != own:
+                    raise ValueError(
+                        f"api_params model {scope['model']!r} differs from the service's "
+                        f"row {own!r}; build a service for that row "
+                        f"(LLMServiceFactory.create). Nothing was sent.")
+
+    def _resolved_destination(self, call_kwargs: dict) -> Tuple[Optional[str], str]:
+        """(jurisdiction, detail) of where this service's request would go,
+        for the personal-data guard; jurisdiction None when the destination
+        cannot be resolved. Services that can resolve theirs override it;
+        the default resolves nothing, so personal data is refused."""
+        return None, f"{type(self).__name__} does not resolve its destination"
 
     # How this provider's remaining-credit balance can be queried, statically
     # discoverable so a monitor can branch policy WITHOUT a network call:
@@ -924,9 +1085,14 @@ class BaseLLMService(ABC):
             per_request = ceiling
         else:
             per_request = min(ceiling, config.get("spend_cap.assumed_output_tokens"))
-        system_usd = (len(conversations) * (len(system or "") // _EST_CHARS_PER_TOKEN)
-                      * self.model.input_price / 1_000_000)
-        return self._estimate_cost_usd(conversations, ceiling, per_request) + system_usd
+        estimate = self._estimate_cost_usd(conversations, ceiling, per_request,
+                                           system_tokens=_est_tokens(system))
+        if estimate <= 0:
+            # A paid call is never admitted as free: a zero estimate (a short
+            # prompt with expected_output_tokens=0) counts one input and one
+            # output token per request against the cap.
+            estimate = max(1, len(conversations)) * self._call_cost(1, 1)
+        return estimate
 
     def _supports_native_batch(self) -> bool:
         """Whether this service can reach a native batch API. Overridden by
@@ -939,25 +1105,27 @@ class BaseLLMService(ABC):
         conversations: List[Tuple[str, List[Tuple[str, Optional[Any]]]]],
         max_tokens: int,
         expected_output_tokens: Optional[int] = None,
+        system_tokens: int = 0,
     ) -> float:
         """Crude job cost over seam-format conversations: chars/4 (+ flat per
-        image) input tokens, and per request ``expected_output_tokens`` output
-        tokens when given, else the full ``max_tokens`` (worst case). Only
-        needs to be right within ~2-3x to route correctly."""
-        in_tokens = 0
+        image, + ``system_tokens``) input tokens per request, and per request
+        ``expected_output_tokens`` output tokens when given, else the full
+        ``max_tokens`` (worst case). Each request is priced on the row's
+        long-context tier when its input passes the threshold (as recorded
+        usage is). Only needs to be right within ~2-3x to route correctly."""
+        per_request = max_tokens if expected_output_tokens is None else expected_output_tokens
+        out_tokens = per_request or 0
+        total = 0.0
         for _cid, messages in conversations:
+            in_tokens = system_tokens
             for text, image in messages:
-                in_tokens += len(text or "") // _EST_CHARS_PER_TOKEN
+                in_tokens += _est_tokens(text)
                 if image is not None:
                     images = image if isinstance(image, list) else [image]
                     in_tokens += _EST_IMAGE_TOKENS * sum(
                         1 for img in images if img is not None)
-        per_request = max_tokens if expected_output_tokens is None else expected_output_tokens
-        out_tokens = len(conversations) * per_request
-        return (
-            in_tokens * self.model.input_price
-            + out_tokens * self.model.output_price
-        ) / 1_000_000
+            total += self._call_cost(in_tokens, out_tokens)
+        return total
 
     def _route_to_native_batch(
         self,

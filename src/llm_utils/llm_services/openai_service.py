@@ -21,9 +21,11 @@ from openai import AsyncOpenAI, OpenAI
 
 from ..base_llm_service import (
     BaseLLMService, _backoff_seconds, is_account_fatal_error, is_rate_limit_error,
-    make_mechanism_error, redact_secrets, require_row_provider, text_or_empty_output,
+    make_mechanism_error, redact_secrets, require_row_provider, require_unique_ids,
+    routing_params_present, same_endpoint, text_or_empty_output,
 )
-from ..usage_callback import STATUS_TIMEOUT
+from ..constants import OPENAI_API_URL
+from ..usage_callback import STATUS_ERROR, STATUS_TIMEOUT
 from ..llm_model import LLMModel, ModelQuirk, Provider
 from .. import constants as _constants  # noqa: F401  (side effect: load_dotenv)
 from ..media_utils import encode_image_to_b64
@@ -131,6 +133,10 @@ class OpenAIService(BaseLLMService):
         # Sync client for the blocking batch flow (files + batches endpoints);
         # created lazily so realtime-only use never builds it.
         self._sync_client: Optional[OpenAI] = None
+        # Batches the blocking batch_chat answered: their provider files are
+        # deleted by close() (a clean ``with`` exit), never before the
+        # answers are back with the caller.
+        self._answered_batches: List[str] = []
         logger.info(f"Initialized {self.SERVICE_NAME} service with {model.model_id}")
 
     # ------------------------------------------------------------------
@@ -248,17 +254,23 @@ class OpenAIService(BaseLLMService):
                     self._check_fatal_error(e, self.model.model_id)
                     logger.error(f"{self.SERVICE_NAME} API error: {err}")
                     return make_mechanism_error(err)
-                # The call completed and is billed: record it once, and keep a
-                # malformed body (e.g. no choices) out of the failure path.
+                # The call completed and is billed: record it once. A body
+                # that cannot be read (e.g. no choices) is still billed, and
+                # is recorded with status "error".
+                try:
+                    text, parse_error = self._extract_response(response), None
+                except Exception as e:  # noqa: BLE001 (per-item contract)
+                    text, parse_error = None, e
                 if hasattr(response, "usage") and response.usage:
                     in_tok = response.usage.prompt_tokens or 0
                     out_tok = response.usage.completion_tokens or 0
                     self._record_usage(
-                        in_tok, out_tok, self._call_cost(in_tok, out_tok), is_test)
-                try:
-                    return self._extract_response(response)
-                except Exception as e:  # noqa: BLE001 — per-item contract
-                    return make_mechanism_error(f"response parse error: {e}")
+                        in_tok, out_tok, self._call_cost(in_tok, out_tok), is_test,
+                        **self._malformed_outcome(parse_error))
+                if parse_error is not None:
+                    return make_mechanism_error(
+                        f"response parse error: {redact_secrets(parse_error)}")
+                return text
         return make_mechanism_error("retries exhausted (unreachable)")
 
     # ------------------------------------------------------------------
@@ -267,10 +279,12 @@ class OpenAIService(BaseLLMService):
     # Same three-helper shape as ClaudeService/GoogleService (submit → poll →
     # collect); the JSONL file transport is an implementation detail hidden
     # here: the file is built in memory and uploaded via the Files API —
-    # nothing touches disk. The blocking ``batch_chat`` deletes the batch's
-    # files once it holds the answers; ``harvest_batch_chat`` never deletes
-    # (the files are the only copy until the caller has saved the answers),
-    # and ``cleanup_batch_chat`` deletes them when the caller is done.
+    # nothing touches disk. Neither the blocking ``batch_chat`` nor
+    # ``harvest_batch_chat`` deletes the batch's files (they are the only copy
+    # until the caller has the answers): ``close()`` (a clean ``with`` exit)
+    # deletes those of batches ``batch_chat`` answered, and
+    # ``cleanup_batch_chat`` deletes any finished batch's when the caller is
+    # done.
     # ------------------------------------------------------------------
 
     def _supports_native_batch(self) -> bool:
@@ -281,11 +295,28 @@ class OpenAIService(BaseLLMService):
     @property
     def sync_client(self) -> OpenAI:
         if self._sync_client is None:
-            client_kwargs: Dict[str, Any] = {"api_key": self.api_key}
-            if self.BASE_URL:
-                client_kwargs["base_url"] = self.BASE_URL
-            self._sync_client = OpenAI(**client_kwargs)
+            # The same endpoint the realtime client resolved at construction
+            # (the one the personal-data guard checked), never a fresh read
+            # of the environment.
+            self._sync_client = OpenAI(
+                api_key=self.api_key, base_url=str(self.async_client.base_url))
         return self._sync_client
+
+    def _resolved_destination(self, call_kwargs: dict):
+        """The registered endpoint's jurisdiction when the client really
+        sends there (no base-URL override from the environment) and no
+        api_params steer an aggregator's routing; else unresolved."""
+        registered = self.BASE_URL or OPENAI_API_URL
+        clients = [self.async_client] + (
+            [self._sync_client] if self._sync_client is not None else [])
+        for client in clients:
+            actual = str(getattr(client, "base_url", ""))
+            if not same_endpoint(actual, registered):
+                return None, f"client base URL {actual!r} is not the registered {registered!r}"
+        key = routing_params_present(self.api_params, call_kwargs.get("api_params"))
+        if key is not None:
+            return None, f"api_params {key!r} steers routing the guard cannot judge"
+        return getattr(self.PROVIDER, "jurisdiction", None), f"registered endpoint {registered}"
 
     def _submit_batch(
         self,
@@ -330,11 +361,19 @@ class OpenAIService(BaseLLMService):
             self._raise_if_account_fatal(e)
             raise
 
+    @staticmethod
+    def _malformed_outcome(parse_error: Optional[BaseException]) -> Dict[str, Any]:
+        """The usage-record outcome of a billed reply: status "error" when it
+        could not be read, else nothing (an ordinary success)."""
+        if parse_error is None:
+            return {}
+        return {"status": STATUS_ERROR, "error_class": "malformed_response"}
+
     def _poll_until_done(self, batch):
+        # The spend hold already moved onto the batch at submission.
         elapsed = 0
         while batch.status not in _BATCH_TERMINAL_STATUSES:
             if elapsed >= self.batch_timeout:
-                self._hold_running_batch(batch.id)
                 raise TimeoutError(
                     f"{self.SERVICE_NAME} batch {batch.id} not done after "
                     f"{self.batch_timeout}s — it keeps running server-side; "
@@ -361,13 +400,20 @@ class OpenAIService(BaseLLMService):
 
     def _collect_results(
         self, batch, is_test: bool, record_usage: bool = True,
-        cleanup: bool = True,
+        cleanup: bool = False,
     ) -> Dict[str, str]:
         """Map custom_id → response text (or mechanism-error string) from a
-        terminal batch; records usage at batch price and one failed-call row
-        per errored item (unless ``record_usage`` is False); deletes the
-        batch's files unless ``cleanup`` is False (the resumable harvest)."""
+        terminal batch; records usage at batch price, labeled with the model
+        each item ran, and one failed-call row per errored item (unless
+        ``record_usage`` is False). Each item is recorded once per run
+        (``_claim_batch_item``), so a retried or recovering harvest never
+        records an item twice. Never deletes the batch's files unless
+        ``cleanup`` is True: they are the only copy until the caller holds
+        the answers."""
         results: Dict[str, str] = {}
+
+        def claim(item: Any) -> bool:
+            return record_usage and self._claim_batch_item(batch.id, item)
 
         if batch.status == "failed":
             # Wholesale validation failure — no per-item results exist; the
@@ -375,7 +421,8 @@ class OpenAIService(BaseLLMService):
             errs = "; ".join(
                 f"{e.code}: {e.message}" for e in (batch.errors.data or [])
             ) if getattr(batch, "errors", None) else "unknown error"
-            logger.error(f"{self.SERVICE_NAME} batch {batch.id} failed: {errs}")
+            logger.error(
+                f"{self.SERVICE_NAME} batch {batch.id} failed: {redact_secrets(errs)}")
 
         if batch.output_file_id:
             for entry in self._download_jsonl(batch.output_file_id):
@@ -384,36 +431,44 @@ class OpenAIService(BaseLLMService):
                 if entry.get("error") or not resp or resp.get("status_code") != 200:
                     detail = entry.get("error") or {
                         "status_code": resp.get("status_code") if resp else None}
-                    if record_usage:
+                    if claim(cid):
                         self._record_batch_item_failure(detail, is_test)
-                    results[cid] = make_mechanism_error(f"batch item error: {detail}")
+                    results[cid] = make_mechanism_error(
+                        f"batch item error: {redact_secrets(detail)}")
                     continue
-                body = resp["body"]
+                body = resp.get("body") or {}
                 usage = body.get("usage") or {}
                 in_tok = usage.get("prompt_tokens", 0) or 0
                 out_tok = usage.get("completion_tokens", 0) or 0
-                # Batch API bills at half the realtime list price, priced as
-                # the model the batch ran (not this harvester's row).
-                cost = self._call_cost(
-                    in_tok, out_tok, self._priced_model(body.get("model")),
-                    self.BATCH_COST_DISCOUNT)
-                if record_usage:
-                    self._record_usage(in_tok, out_tok, cost, is_test)
-                choice = body["choices"][0]
-                results[cid] = text_or_empty_output(
-                    (choice.get("message") or {}).get("content"),
-                    choice.get("finish_reason"),
-                    f"[LLM response filtered out due to: "
-                    f"{choice.get('finish_reason')}]")
+                try:
+                    choice = body["choices"][0]
+                    text, parse_error = text_or_empty_output(
+                        (choice.get("message") or {}).get("content"),
+                        choice.get("finish_reason"),
+                        f"[LLM response filtered out due to: "
+                        f"{choice.get('finish_reason')}]"), None
+                except Exception as e:  # noqa: BLE001 (per-item contract)
+                    text, parse_error = None, e
+                if claim(cid):
+                    # Batch API bills at half the realtime list price,
+                    # priced and labeled as the model the batch ran (not
+                    # this harvester's row).
+                    priced = self._priced_model(body.get("model"))
+                    self._record_usage(
+                        in_tok, out_tok,
+                        self._call_cost(in_tok, out_tok, priced, self.BATCH_COST_DISCOUNT),
+                        is_test, model=priced, **self._malformed_outcome(parse_error))
+                results[cid] = text if parse_error is None else make_mechanism_error(
+                    f"response parse error: {redact_secrets(parse_error)}")
 
         if batch.error_file_id:
             for entry in self._download_jsonl(batch.error_file_id):
                 cid = entry.get("custom_id")
                 if cid and cid not in results:
-                    if record_usage:
+                    if claim(cid):
                         self._record_batch_item_failure(entry.get("error"), is_test)
                     results[cid] = make_mechanism_error(
-                        f"batch item error: {entry.get('error')}")
+                        f"batch item error: {redact_secrets(entry.get('error'))}")
 
         if cleanup:
             self._cleanup_batch_files(batch)
@@ -432,15 +487,21 @@ class OpenAIService(BaseLLMService):
             code, status=STATUS_TIMEOUT if "expired" in code else None,
             is_test=is_test)
 
-    def _cleanup_batch_files(self, batch) -> None:
-        """Best-effort deletion of the batch's input/output/error files —
-        they otherwise persist in the org's file storage."""
+    def _cleanup_batch_files(self, batch) -> List[str]:
+        """Delete the batch's input/output/error files (they otherwise
+        persist in the org's file storage); returns the ids that could not
+        be deleted. A file already gone counts as deleted."""
+        failed: List[str] = []
         for fid in (batch.input_file_id, batch.output_file_id, batch.error_file_id):
             if fid:
                 try:
                     self.sync_client.files.delete(fid)
-                except Exception as e:  # noqa: BLE001 — housekeeping only
+                except Exception as e:  # noqa: BLE001 (reported to the caller)
+                    if getattr(e, "status_code", None) == 404:
+                        continue
                     logger.warning(f"could not delete batch file {fid}: {redact_secrets(e)}")
+                    failed.append(fid)
+        return failed
 
     # ------------------------------------------------------------------
     # Public API
@@ -462,16 +523,31 @@ class OpenAIService(BaseLLMService):
             for cid, msgs in conversations
         ]
 
+        self._check_model_override(self.api_params, extra)
+
         if self._route_to_native_batch(
                 tuple_view(conversations), max_tokens, self._output_hint(kwargs)):
+            # Results come back by custom_id: a repeated id is refused first.
+            require_unique_ids(conversations)
             batch = self._submit_batch(prepared, temperature, max_tokens, extra)
+            # Accepted: the spend hold now stays on the batch until it is
+            # harvested, whatever happens below.
+            self._hold_running_batch(batch.id)
             batch = self._poll_until_done(batch)
-            results_map = self._collect_results(
-                batch, is_test, record_usage=self._claim_batch_record(batch.id))
+            # Files are kept until the answers are back with the caller
+            # (close(), or cleanup_batch_chat), so a failure here or in the
+            # caller leaves the batch harvestable.
+            results_map = self._collect_results(batch, is_test)
             for cid, _ in prepared:
-                if cid not in results_map:  # e.g. a wholesale-failed batch
+                if cid not in results_map and self._claim_batch_item(batch.id, cid):
+                    # e.g. a wholesale-failed batch
                     self._record_batch_item_failure(
                         {"code": f"batch_{batch.status}"}, is_test)
+            self._settle_running_batch(batch.id)
+            self._answered_batches.append(batch.id)
+            logger.info(
+                f"{self.SERVICE_NAME} batch {batch.id} answered; its provider files "
+                f"are deleted by close() or cleanup_batch_chat('{batch.id}')")
             return [
                 (cid, results_map.get(cid, make_mechanism_error(
                     f"missing from batch results (status={batch.status})")))
@@ -516,6 +592,7 @@ class OpenAIService(BaseLLMService):
             kwargs.get("max_tokens", self.max_tokens),
             kwargs.get("api_params"),
         )
+        self._check_model_override(self.api_params, kwargs.get("api_params"))
         params["response_format"] = output_schema
 
         async def _call():
@@ -534,11 +611,18 @@ class OpenAIService(BaseLLMService):
             self._raise_if_account_fatal(e)
             self._check_fatal_error(e, self.model.model_id)
             raise
+        try:
+            parsed, parse_error = response.choices[0].message.parsed, None
+        except Exception as e:  # noqa: BLE001 (recorded, then raised)
+            parsed, parse_error = None, e
         if getattr(response, "usage", None):
             in_tok = response.usage.prompt_tokens or 0
             out_tok = response.usage.completion_tokens or 0
-            self._record_usage(in_tok, out_tok, self._call_cost(in_tok, out_tok), is_test)
-        return response.choices[0].message.parsed
+            self._record_usage(in_tok, out_tok, self._call_cost(in_tok, out_tok), is_test,
+                               **self._malformed_outcome(parse_error))
+        if parse_error is not None:
+            raise parse_error
+        return parsed
 
     # ------------------------------------------------------------------
     # Resumable batch API — same contract as ClaudeService: submit / status /
@@ -558,6 +642,7 @@ class OpenAIService(BaseLLMService):
             raise NotImplementedError(
                 f"{self.SERVICE_NAME}: /v1/batches exists only on the real "
                 f"OpenAI endpoint")
+        self._check_model_override(self.api_params, kwargs.get("api_params"))
         prepared = [
             (cid, self._format_conversation(msgs, system_message))
             for cid, msgs in conversations
@@ -590,12 +675,14 @@ class OpenAIService(BaseLLMService):
 
         Failed/expired entries come back as mechanism-error strings (same
         contract as `batch_chat`); usage/cost is recorded at batch price for
-        succeeded entries. A submitted request with no result line comes back
-        as a mechanism error under its id (read from the batch's input file),
-        and records one failed-call row; when the input file is gone, the
-        rows are still recorded by count (``request_counts.total``) and only
-        the present entries return. Outcomes are recorded the FIRST time this
-        process harvests a given batch id only.
+        succeeded entries, labeled with the model each ran. A submitted
+        request with no result line comes back as a mechanism error under its
+        id (read from the batch's input file), and records one failed-call
+        row; when the input file is gone, the rows are still recorded by
+        count (``request_counts.total``) and only the present entries return.
+        Each item's outcome is recorded once per process, whichever harvest
+        (or failed earlier attempt, or blocking ``batch_chat``) reaches it
+        first.
 
         Harvest never deletes the batch's files at the provider: save the
         answers, then call ``cleanup_batch_chat(batch_id)``."""
@@ -609,24 +696,19 @@ class OpenAIService(BaseLLMService):
         )
         if batch.status not in _BATCH_TERMINAL_STATUSES:
             return None
-        record = self._claim_batch_record(batch_id)
-        try:
-            results_map = self._collect_results(
-                batch, is_test, record_usage=record, cleanup=False)
-        except BaseException:
-            if record:
-                self._release_batch_record(batch_id)
-            raise
+        results_map = self._collect_results(batch, is_test)
         counts = getattr(batch, "request_counts", None)
         total = getattr(counts, "total", None) or 0
         submitted = self._submitted_ids(batch) if total > len(results_map) else None
         if submitted is not None:
             missing = [cid for cid in submitted if cid not in results_map]
+            keys = list(missing)
         else:
             # The ids are unknown here (input file gone), the count is not.
             missing = [None] * max(0, total - len(results_map))
-        for cid in missing:
-            if record:
+            keys = [("missing", n) for n in range(len(missing))]
+        for cid, key in zip(missing, keys):
+            if self._claim_batch_item(batch_id, key):
                 self._record_batch_item_failure(
                     {"code": f"batch_{batch.status}"}, is_test)
             if cid is not None:
@@ -648,9 +730,14 @@ class OpenAIService(BaseLLMService):
             return None
 
     def cleanup_batch_chat(self, batch_id: str) -> None:
-        """Delete a harvested batch's input, output and error files at the
+        """Delete a finished batch's input, output and error files at the
         provider. Call it once the answers are saved: after this, the batch
-        can no longer be harvested."""
+        can no longer be harvested.
+
+        Refuses (``ValueError``, nothing deleted) a batch that is not in a
+        terminal status: its input file is still being read. Raises
+        ``RuntimeError`` naming the files that could not be deleted (each
+        file is tried; a file already gone counts as deleted)."""
         if self.BASE_URL is not None:
             raise NotImplementedError(
                 f"{self.SERVICE_NAME}: /v1/batches exists only on the real "
@@ -659,4 +746,40 @@ class OpenAIService(BaseLLMService):
             lambda: self.sync_client.batches.retrieve(batch_id),
             label=f"{self.SERVICE_NAME} batches.retrieve ({batch_id})",
         )
-        self._cleanup_batch_files(batch)
+        if batch.status not in _BATCH_TERMINAL_STATUSES:
+            raise ValueError(
+                f"{self.SERVICE_NAME} batch {batch_id} is {batch.status!r}, not "
+                f"finished; nothing was deleted. Clean up after it ends.")
+        failed = self._cleanup_batch_files(batch)
+        if failed:
+            raise RuntimeError(
+                f"{self.SERVICE_NAME} batch {batch_id}: could not delete files "
+                f"{failed}; they remain at the provider")
+        if batch_id in self._answered_batches:
+            self._answered_batches.remove(batch_id)
+
+    def close(self) -> None:
+        """Delete the provider files of the batches this instance's blocking
+        ``batch_chat`` answered (their answers are back with the caller).
+        A file that cannot be deleted is logged with its batch id, never
+        raised: closing always completes."""
+        pending, self._answered_batches = list(self._answered_batches), []
+        for batch_id in pending:
+            try:
+                self.cleanup_batch_chat(batch_id)
+            except Exception as e:  # noqa: BLE001 (closing never fails)
+                logger.warning(f"{self.SERVICE_NAME} batch {batch_id}: files not "
+                               f"cleaned up ({redact_secrets(e)})")
+        super().close()
+
+    def __exit__(self, exc_type, *args):
+        # Leaving a ``with`` block on an exception: the caller may not have
+        # saved the answers, so the batch files stay (harvestable).
+        if exc_type is not None:
+            if self._answered_batches:
+                logger.warning(
+                    f"{self.SERVICE_NAME}: exiting on an exception; batch files kept "
+                    f"for {self._answered_batches} (harvest_batch_chat recovers them)")
+            self._answered_batches = []
+            return super().close()
+        self.close()

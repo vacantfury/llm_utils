@@ -111,22 +111,47 @@ def _canonical(state: Any) -> str:
     return json.dumps(state, sort_keys=True, ensure_ascii=False)
 
 
+# The state encoding's version, carried in every stored state hash.
+_STATE_HASH_VERSION = "v2"
+
+
 def _state_hash(state: Any) -> str:
-    """A row's text, hashed: new text under an old id asks again. A string
-    that reads as the serialized form of a non-string value (``"[]"``,
-    ``'{"a": 1}'``) is marked as a string, so it never shares a hash with
-    that value; every other string hashes as before."""
-    if isinstance(state, str):
-        text = state
-        try:
-            value = json.loads(state)
-        except ValueError:
-            value = state
-        if not isinstance(value, str) and _canonical(value) == state:
-            text = "str:" + state
-    else:
-        text = _canonical(state)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    """A row's state, hashed: new content under an old id asks again. The
+    state is encoded as JSON with its type (a string is a JSON string, so
+    ``"[]"``, ``[]`` and ``"str:[]"`` are three different states), under a
+    version tag the stored hash carries."""
+    text = json.dumps(["state", _STATE_HASH_VERSION, state], sort_keys=True,
+                      ensure_ascii=False, default=str)
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    return f"{_STATE_HASH_VERSION}-{digest}"
+
+
+def _legacy_state_hash(state: Any) -> Optional[str]:
+    """The unversioned hash records written before the typed encoding carry,
+    for a state that encoding could not confuse with another: a string that
+    does not read as the serialized form of a non-string value. None for
+    every other state (a JSON value, or a string such as ``"[]"``): its old
+    record cannot tell which of the two it answered, so it is asked again."""
+    if not isinstance(state, str):
+        return None
+    try:
+        value = json.loads(state)
+    except ValueError:
+        value = state
+    if not isinstance(value, str):
+        return None
+    return hashlib.sha256(state.encode("utf-8")).hexdigest()[:16]
+
+
+def _state_matches(rec: Mapping[str, Any], state: Any) -> bool:
+    """Whether a cached record answered this exact state."""
+    stored = rec.get("state_hash")
+    if not isinstance(stored, str):
+        return False
+    if stored.startswith(_STATE_HASH_VERSION + "-"):
+        return stored == _state_hash(state)
+    legacy = _legacy_state_hash(state)
+    return legacy is not None and stored == legacy
 
 
 def _backend_model(backend: Any) -> Optional[str]:
@@ -147,9 +172,9 @@ def _same_model(rec: Mapping[str, Any], backend: Any, model: Optional[str]) -> b
         return True
     if "backend_model" in rec:
         return rec["backend_model"] == model
-    if isinstance(getattr(backend, "model", None), str):
-        return rec.get("model") == model
-    return True
+    # An older record without ``backend_model``: reused only when the model
+    # it stored is the one asked now; otherwise it is asked again.
+    return rec.get("model") == model
 
 
 def _record(rid: str, qset: QuestionSet, ev: Any) -> dict:
@@ -232,7 +257,7 @@ def _answer_backend(qset: QuestionSet, rows: List[dict], backend: Backend,
     # Only records of these rows, asked about their current text by this
     # backend's model, count.
     cached = {r["id"]: cached[r["id"]] for r in rows if r["id"] in cached
-              and cached[r["id"]].get("state_hash") == _state_hash(r["state"])
+              and _state_matches(cached[r["id"]], r["state"])
               and _same_model(cached[r["id"]], backend, model)}
     stamp = {"backend_model": model} if model is not None else {}
     todo = [r for r in rows if cached.get(r["id"], {}).get("status") != "ok"]
@@ -673,7 +698,9 @@ def eval_backends(qset: QuestionSet, rows: Sequence[Mapping[str, Any]],
     ``workers`` overrides the concurrency: one number for every backend, or a
     mapping by backend name. ``eval_splits``, ``fit_fraction`` and ``seed``
     override the ``judge`` config for this call. ``personal_data`` is passed
-    to every backend (Jev refuses it; LLM backends leave it to the caller).
+    to every backend: a service-backed backend admits it only to a confirmed
+    destination (Jev also needs ``zero_retention=True``), a row it refuses is
+    counted as refused; a ``complete=`` backend leaves it to the caller.
 
     ``split_strategy`` overrides ``judge.split_strategy``:
     ``random`` (default) preserves stratified random splits; ``grouped``
@@ -739,7 +766,7 @@ def fit_combiner(qset: QuestionSet, rows: Sequence[Mapping[str, Any]], backend_n
     for r in checked:
         rec = records.get(r["id"])
         if (rec and rec.get("status") == "ok"
-                and rec.get("state_hash") == _state_hash(r["state"])):
+                and _state_matches(rec, r["state"])):
             evs.append(_evaluation(rec))
             labels.append(r["label"])
             models[rec.get("model")] += 1

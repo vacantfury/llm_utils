@@ -45,8 +45,9 @@ _lock = threading.Lock()
 _spent = 0.0
 _reserved = 0.0
 _committed: Dict[str, float] = {}
-# Harvested batches whose outcome rows this run has recorded (service name,
-# batch id): one claim per batch, whichever instance or thread harvests it.
+# Harvested batch items whose outcome rows this run has recorded (service
+# name, batch id, item): one claim per item, whichever instance, thread or
+# retry harvests it.
 _claimed: set = set()
 _local = threading.local()
 
@@ -123,8 +124,8 @@ def reset_run_spend() -> None:
 
 
 def claim_batch_record(key) -> bool:
-    """True for the one caller this run that records a batch's outcome rows
-    (``key`` names the service and batch); False once it is claimed."""
+    """True for the one caller this run that records an outcome row
+    (``key`` names the service, batch and item); False once it is claimed."""
     with _lock:
         if key in _claimed:
             return False
@@ -188,6 +189,19 @@ def commit_batch(batch_id: str, estimate: float) -> None:
     """Hold a submitted native batch's estimate until it is harvested."""
     with _lock:
         _committed[str(batch_id)] = max(0.0, float(estimate))
+
+
+def transfer_to_batch(hold: Hold, batch_id: str, factor: float = 1.0) -> None:
+    """A native batch was accepted: move what is left of an admitted call's
+    reservation (times ``factor``, the batch price) onto the batch id, so it
+    stays counted until the batch is harvested (``settle_batch``), whatever
+    the call does next."""
+    global _reserved
+    with _lock:
+        moved = hold.remaining
+        _reserved = max(0.0, _reserved - moved)
+        hold.remaining = 0.0
+        _committed[str(batch_id)] = _committed.get(str(batch_id), 0.0) + max(0.0, moved * factor)
 
 
 def settle_batch(batch_id: str) -> None:

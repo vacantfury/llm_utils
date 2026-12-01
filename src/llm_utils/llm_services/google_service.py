@@ -13,7 +13,6 @@ import os
 import time
 import contextvars
 from concurrent.futures import ThreadPoolExecutor
-from itertools import zip_longest
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 try:  # Pillow is only needed for image messages; text-only use works without it
@@ -24,7 +23,7 @@ import google.genai as genai
 
 from ..base_llm_service import (
     BaseLLMService, make_mechanism_error, redact_secrets, require_unique_ids,
-    text_or_empty_output,
+    same_endpoint, text_or_empty_output,
 )
 from ..usage_callback import STATUS_TIMEOUT
 from ..llm_model import LLMModel, ModelQuirk
@@ -37,6 +36,13 @@ logger = get_logger(__name__)
 # on thought before a word of visible text appears — the caller's max_tokens
 # means VISIBLE text, so grant this much extra for the thinking share.
 _THINKING_HEADROOM = 8192
+
+# The endpoint Google rows register (the Gemini Developer API).
+_GEMINI_API_URL = "https://generativelanguage.googleapis.com/"
+
+# Request-metadata key carrying the caller's item id through a native batch:
+# results are matched back by it, never by position.
+_ITEM_ID_KEY = "llm_utils_item_id"
 
 _TERMINAL_STATES = frozenset({
     "JOB_STATE_SUCCEEDED",
@@ -54,6 +60,15 @@ def _usage_tokens(um) -> Tuple[int, int]:
     out_tok = (getattr(um, "candidates_token_count", 0) or 0) + (
         getattr(um, "thoughts_token_count", 0) or 0)
     return in_tok, out_tok
+
+
+def _item_id(inline_resp) -> Optional[str]:
+    """The item id a batch response carries in its metadata, else None."""
+    metadata = getattr(inline_resp, "metadata", None)
+    if isinstance(metadata, dict):
+        value = metadata.get(_ITEM_ID_KEY)
+        return value if isinstance(value, str) else None
+    return None
 
 
 def _google_empty_reason(resp) -> Any:
@@ -108,6 +123,21 @@ class GoogleService(BaseLLMService):
 
     def _supports_native_batch(self) -> bool:
         return True
+
+    def _resolved_destination(self, call_kwargs: dict):
+        """The registered endpoint's jurisdiction when the client really
+        sends to the Gemini Developer API (not Vertex AI, no base-URL
+        override from the environment) and no ``http_options`` in
+        api_params moves it; else unresolved."""
+        api_client = getattr(self.client, "_api_client", None)
+        if api_client is None or getattr(api_client, "vertexai", False):
+            return None, "client is not on the Gemini Developer API"
+        actual = getattr(getattr(api_client, "_http_options", None), "base_url", None)
+        if not same_endpoint(actual, _GEMINI_API_URL):
+            return None, f"client base URL {actual!r} is not the registered {_GEMINI_API_URL!r}"
+        if "http_options" in self.api_params:
+            return None, "api_params http_options can move the request"
+        return "us", f"registered endpoint {_GEMINI_API_URL}"
 
     def _output_budget(self, max_tokens: int) -> int:
         """The effective max_output_tokens: thinking models get headroom so
@@ -239,7 +269,7 @@ class GoogleService(BaseLLMService):
         system_message: Optional[str] = None,
     ) -> list:
         inline_requests = []
-        for _item_id, parts in prepared:
+        for item_id, parts in prepared:
             contents = []
             for p in parts:
                 if isinstance(p, str) or (PIL is not None and isinstance(p, PIL.Image.Image)):
@@ -250,6 +280,8 @@ class GoogleService(BaseLLMService):
                 "contents": contents,
                 "config": self._build_config(
                     temperature, max_tokens, system_message),
+                # Carried back on the response: results map by it.
+                "metadata": {_ITEM_ID_KEY: str(item_id)},
             })
         return inline_requests
 
@@ -281,11 +313,11 @@ class GoogleService(BaseLLMService):
     def _poll_until_done(self, batch_job):
         """Poll to ANY terminal state and return the job — failed / cancelled
         / expired jobs are returned too, so partial results (already billed)
-        can be collected instead of thrown away."""
+        can be collected instead of thrown away. The spend hold already
+        moved onto the job at submission."""
         elapsed = 0
         while self._job_state(batch_job) not in _TERMINAL_STATES:
             if elapsed >= self.batch_timeout:
-                self._hold_running_batch(batch_job.name)
                 raise TimeoutError(
                     f"Google batch {batch_job.name} not done after "
                     f"{self.batch_timeout}s — it keeps running server-side; "
@@ -321,37 +353,90 @@ class GoogleService(BaseLLMService):
                 return sum(c for c in counts if isinstance(c, int))
         return None
 
+    @staticmethod
+    def _submitted_item_ids(batch_job) -> Optional[List[str]]:
+        """The item ids the job was submitted with, in order, when the job
+        object carries its inlined requests with their metadata; else None."""
+        src = getattr(batch_job, "src", None)
+        requests = getattr(src, "inlined_requests", None) if src else None
+        if not requests:
+            return None
+        ids = []
+        for req in requests:
+            metadata = (req.get("metadata") if isinstance(req, dict)
+                        else getattr(req, "metadata", None))
+            value = metadata.get(_ITEM_ID_KEY) if isinstance(metadata, dict) else None
+            if not isinstance(value, str):
+                return None
+            ids.append(value)
+        return ids
+
     def _collect_results(
         self,
         batch_job,
         item_ids: List[str],
         is_test: bool,
         record_usage: bool = True,
+        positional: bool = False,
     ) -> List[Tuple[str, str]]:
-        """Zip item ids against the job's inlined responses (Google's inline
-        batch carries no custom_id — correspondence is positional). Missing
-        responses — count mismatch, or a failed/expired job with no output —
-        become mechanism errors naming the job state, never silent drops.
-        Usage and failed-call rows are recorded unless ``record_usage`` is
-        False."""
+        """One ``(item_id, text)`` per id, matched by the item id each
+        response carries in its metadata (``_ITEM_ID_KEY``), never by
+        position: an id with no response (count mismatch, a failed or expired
+        job with no output) becomes a mechanism error naming the job state,
+        never a silent drop or a neighbour's answer. A billed response whose
+        id is missing or unknown is recorded, not returned. ``positional``
+        is only for jobs submitted by an earlier release, whose requests
+        carried no id (``harvest_batch_chat``). Usage (labeled with the
+        model the job ran) and failed-call rows are recorded once per item
+        per run, unless ``record_usage`` is False."""
         state = self._job_state(batch_job)
         if state != "JOB_STATE_SUCCEEDED":
             logger.error(f"Google batch {batch_job.name} ended {state}")
 
         dest = getattr(batch_job, "dest", None)
         inlined = (getattr(dest, "inlined_responses", None) or []) if dest else []
-        if len(inlined) > len(item_ids):
+
+        def claim(item: Any) -> bool:
+            return record_usage and self._claim_batch_item(batch_job.name, item)
+
+        wanted = set(item_ids)
+        by_id: Dict[str, Any] = {}
+        stray: List[Tuple[Any, Any]] = []     # (claim key, response) not returned
+        if positional:
+            by_id = dict(zip(item_ids, inlined))
+            stray = [(("extra", n), r) for n, r in enumerate(inlined[len(item_ids):])]
+        else:
+            for n, inline_resp in enumerate(inlined):
+                rid = _item_id(inline_resp)
+                if rid in wanted and rid not in by_id:
+                    by_id[rid] = inline_resp
+                else:
+                    stray.append((rid if rid is not None and rid not in wanted
+                                  else ("unattributed", n), inline_resp))
+        if stray:
             logger.warning(
-                f"Google batch returned {len(inlined)} responses for "
-                f"{len(item_ids)} requests — extra responses ignored")
+                f"Google batch {batch_job.name}: {len(stray)} response(s) carry no "
+                f"submitted item id; recorded, not returned")
 
         priced = self._priced_model(getattr(batch_job, "model", None))
+
+        def record_billed(key: Any, resp: Any) -> None:
+            if hasattr(resp, "usage_metadata") and resp.usage_metadata and claim(key):
+                in_tok, out_tok = _usage_tokens(resp.usage_metadata)
+                # Batch mode bills at half the realtime list price, priced
+                # and labeled as the model the job ran (not this harvester's row).
+                cost = self._call_cost(in_tok, out_tok, priced, self.BATCH_COST_DISCOUNT)
+                self._record_usage(in_tok, out_tok, cost, is_test, model=priced)
+
+        for key, inline_resp in stray:
+            if getattr(inline_resp, "response", None):
+                record_billed(key, inline_resp.response)
+
         results: List[Tuple[str, str]] = []
-        for item_id, inline_resp in zip_longest(
-            item_ids, inlined[:len(item_ids)]
-        ):
+        for item_id in item_ids:
+            inline_resp = by_id.get(item_id)
             if inline_resp is None:
-                if record_usage:
+                if claim(item_id):
                     self._record_failure(
                         "batch_missing" if state == "JOB_STATE_SUCCEEDED"
                         else self._state_class(state),
@@ -365,21 +450,13 @@ class GoogleService(BaseLLMService):
                 text = text_or_empty_output(
                     resp.text, _google_empty_reason(resp), "[Empty response]",
                     legacy_blank_only=True)
-
-                if hasattr(resp, "usage_metadata") and resp.usage_metadata:
-                    in_tok, out_tok = _usage_tokens(resp.usage_metadata)
-                    # Batch mode bills at half the realtime list price, priced
-                    # as the model the job ran (not this harvester's row).
-                    cost = self._call_cost(
-                        in_tok, out_tok, priced, self.BATCH_COST_DISCOUNT)
-                    if record_usage:
-                        self._record_usage(in_tok, out_tok, cost, is_test)
+                record_billed(item_id, resp)
             else:
                 # No inline response = the item errored (a content/safety block
                 # instead returns a response with empty text, an EmptyOutput
                 # above). So this is a mechanism failure.
                 detail = getattr(inline_resp, "error", None)
-                if record_usage:
+                if claim(item_id):
                     self._record_failure("batch_item_error", is_test=is_test)
                 text = make_mechanism_error(
                     "no response in batch result"
@@ -441,10 +518,13 @@ class GoogleService(BaseLLMService):
                 prepared, temperature, max_tokens, system_message
             )
             batch_job = self._submit_batch(inline_reqs)
+            # Accepted: the spend hold now stays on the job until it is
+            # harvested, whatever happens below.
+            self._hold_running_batch(batch_job.name)
             batch_job = self._poll_until_done(batch_job)
             results_map = dict(self._collect_results(
-                batch_job, [cid for cid, _ in prepared], is_test,
-                record_usage=self._claim_batch_record(batch_job.name)))
+                batch_job, [cid for cid, _ in prepared], is_test))
+            self._settle_running_batch(batch_job.name)
         elif prepared:
             logger.info(
                 f"Sending {len(prepared)} realtime requests "
@@ -474,11 +554,10 @@ class GoogleService(BaseLLMService):
 
     # ------------------------------------------------------------------
     # Resumable batch API — submit / status / harvest as separate calls.
-    # CAVEAT vs the Claude/OpenAI trios: Google's inline batch carries no
-    # custom_id, so results are POSITIONAL. `submit_batch_chat` preserves
-    # your submission order server-side; `harvest_batch_chat` returns ids
-    # "0", "1", … by position — keep your own id list from submit time and
-    # zip by index.
+    # Each inline request carries its id in request metadata, and
+    # `harvest_batch_chat` returns results under those ids (as the
+    # Claude/OpenAI trios do). Only a job submitted by an earlier release,
+    # whose requests carried no id, comes back positionally ("0", "1", …).
     # ------------------------------------------------------------------
 
     def submit_batch_chat(
@@ -516,19 +595,21 @@ class GoogleService(BaseLLMService):
     ) -> Optional[List[Tuple[str, str]]]:
         """Results of a previously submitted batch, or None while running.
 
-        Ids are POSITIONAL ("0", "1", … in submission order) — Google's
-        inline batch has no custom_id, so keep your own id list from submit
-        time and zip by index. Failed entries come back as mechanism-error
-        strings; usage/cost is recorded at batch price for succeeded entries
-        and one failed-call row per failed or never-answered request, the
-        FIRST time this process harvests a given job (a harvest from a
-        different process records again). When the job object reports how
-        many requests it was submitted with and some responses came back, the
-        list has that many entries, the never-answered ones (taken to be the
-        tail, as in ``batch_chat``) as mechanism errors. A failed or expired
-        job with no responses returns [] and records one row per submitted
-        request when the job object reports the count, else ONE row for the
-        whole job."""
+        Results come back under the ids given at submission, matched by the
+        id each response carries in its request metadata, never by position.
+        When the job object lists its submitted requests, every submitted id
+        gets an entry (never-answered ones as mechanism errors); otherwise
+        the answered ids return, and never-answered requests are recorded by
+        the job's count. A job submitted by an earlier release (no ids in
+        its requests or responses) keeps that release's positional ids
+        ("0", "1", … in submission order). Failed entries come back as
+        mechanism-error strings; usage/cost (labeled with the model the job
+        ran) and one failed-call row per failed or never-answered request
+        are recorded once per item per process (a harvest from a different
+        process records again). A failed or expired job with no responses
+        and no listed requests returns [] and records one row per submitted
+        request when the job reports the count, else ONE row for the whole
+        job."""
         batch_job = self._retry_rate_limit_sync(
             lambda: self.client.batches.get(name=batch_id),
             label=f"Google batches.get ({batch_id})",
@@ -537,27 +618,31 @@ class GoogleService(BaseLLMService):
             return None
         dest = getattr(batch_job, "dest", None)
         inlined = (getattr(dest, "inlined_responses", None) or []) if dest else []
-        # Submitted count from the job object: when some responses came
-        # back, never-answered requests get an entry (and a failed-call row)
-        # of their own. A job with no responses returns [].
         expected = self._request_count(batch_job)
-        item_ids = ([str(i) for i in range(max(len(inlined), expected or 0))]
-                    if inlined else [])
-        record = self._claim_batch_record(batch_id)
-        try:
-            results = self._collect_results(
-                batch_job, item_ids, is_test, record_usage=record)
-        except BaseException:
-            if record:
-                self._release_batch_record(batch_id)
-            raise
+        submitted = self._submitted_item_ids(batch_job)
+        answered = [rid for rid in (_item_id(r) for r in inlined) if rid is not None]
         state = self._job_state(batch_job)
-        if record and state != "JOB_STATE_SUCCEEDED" and not inlined:
-            # No responses: one row per submitted request when the job
-            # reports the count, else one row for the whole job.
-            for _ in range(expected if expected is not None else 1):
-                self._record_failure(
-                    self._state_class(state),
-                    status=STATUS_TIMEOUT if state == "JOB_STATE_EXPIRED" else None,
-                    is_test=is_test)
+        status = STATUS_TIMEOUT if state == "JOB_STATE_EXPIRED" else None
+
+        if submitted is None and inlined and not answered:
+            # Submitted by an earlier release: no ids anywhere, so the
+            # earlier positional contract stands for this job.
+            item_ids = [str(i) for i in range(max(len(inlined), expected or 0))]
+            return self._collect_results(batch_job, item_ids, is_test, positional=True)
+
+        if submitted is not None:
+            return self._collect_results(batch_job, submitted, is_test)
+
+        item_ids = list(dict.fromkeys(answered))
+        results = self._collect_results(batch_job, item_ids, is_test)
+        # Ids unknown here, the count is not: one row per never-answered
+        # request (or one for a whole job that reports no count).
+        unanswered = (expected - len(item_ids) if expected is not None
+                      else (0 if inlined else 1))
+        if state != "JOB_STATE_SUCCEEDED" or expected is not None:
+            for n in range(max(0, unanswered)):
+                if self._claim_batch_item(batch_id, ("missing", n)):
+                    self._record_failure(
+                        self._state_class(state) if state != "JOB_STATE_SUCCEEDED"
+                        else "batch_missing", status=status, is_test=is_test)
         return results

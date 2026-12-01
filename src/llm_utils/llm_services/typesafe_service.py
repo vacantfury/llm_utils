@@ -281,6 +281,14 @@ class TypeSafeService(BaseLLMService):
         self.zero_retention: bool = zero_retention is True
         self._client = httpx2.Client(timeout=self.call_timeout, follow_redirects=False)
 
+    def _resolved_destination(self, call_kwargs: dict):
+        """The row's jurisdiction when the service posts to its route's
+        registered URL; a custom ``base_url`` is unresolved."""
+        from ..base_llm_service import same_endpoint
+        if not same_endpoint(self.base_url, self.route.base_url):
+            return None, f"base_url {self.base_url!r} is not the registered {self.route.base_url!r}"
+        return self.model.jurisdiction, f"registered endpoint {self.route.base_url}"
+
     def close(self) -> None:
         self._client.close()
         super().close()
@@ -299,7 +307,8 @@ class TypeSafeService(BaseLLMService):
         state = args[0] if args else kwargs.get("state", "")
         questions = args[1] if len(args) > 1 else kwargs.get("questions", {})
         chars = len(json.dumps(state, default=str)) + len(json.dumps(questions, default=str))
-        return (chars // 4) * self.model.input_price / 1_000_000
+        # At least one token: a paid call is never admitted as free.
+        return max(1, chars // 4) * self.model.input_price / 1_000_000
 
     # -- the call -------------------------------------------------------------
 

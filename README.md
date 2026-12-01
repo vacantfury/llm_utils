@@ -75,9 +75,24 @@ On `OpenAIService`, `ClaudeService`, and `GoogleService`, batches are also
 **resumable across processes**: `submit_batch_chat(...)` returns the provider
 batch id without waiting; persist it anywhere, then
 `harvest_batch_chat(batch_id)` from any later invocation (None while still
-running); `batch_chat_status(batch_id)` polls. Google caveat: its inline
-batch carries no per-item id, so harvested results are positional (`"0"`,
-`"1"`, … in submission order) — keep your own id list from submit time.
+running); `batch_chat_status(batch_id)` polls. Results come back under your
+own ids on all three (Google's carry the id in request metadata; a Google job
+submitted by a release before this one, with no ids, keeps its positional ids
+`"0"`, `"1"`, …), and `submit_batch_chat` refuses a repeated id. Each item's
+usage is recorded once per process, labeled with the model that ran it. On
+OpenAI the batch's files stay at the provider until the answers are back with
+you: `close()` (or a clean `with` exit) deletes those of batches `batch_chat`
+answered, and `cleanup_batch_chat(batch_id)` deletes any finished batch's
+(it refuses a running batch and raises when a file cannot be deleted).
+
+**Personal data.** Pass `personal_data=True` to `chat`, `batch_chat`,
+`chat_structured` or `submit_batch_chat` when the request carries personal
+data: it is sent only when the service confirms the actual destination (the
+client's base URL, the Bedrock region and endpoint, the SLURM endpoint, a
+Google `http_options` base URL) is the endpoint the model row registers, under
+a US or self-served jurisdiction; otherwise `RetentionPolicyError` and nothing
+is sent. SLURM endpoints count as self-served when loopback or listed in
+`slurm_cluster.self_served_hosts`. Calls without the flag are unchanged.
 
 ### Token logprobs
 
@@ -223,7 +238,8 @@ share of `unknown` answers exceeds the set's `max_unknown_rate` escalates, as
 does one below its label's out-of-fold threshold. A combiner refuses a question
 set whose content differs from the one it was fitted on. Personal data: both
 Jev routes refuse it (`evaluate(..., personal_data=True)` raises
-`RetentionPolicyError`); for an `LLMBackend` it is the caller's policy. A
+`RetentionPolicyError`); an `LLMBackend` built on a service passes the flag
+to it (see Personal data above), and with `complete=` it is the caller's. A
 consumer that runs a model through its own runner passes
 `LLMBackend(complete=fn, name=...)`, where `fn(prompt)` returns the reply text
 (or text and cost). Fitting and the eval need scikit-learn:
@@ -388,7 +404,10 @@ spend, plus the estimates of calls in flight and of submitted but unharvested
 native batches, plus this call's estimate, must stay within
 `spend_cap.max_usd_per_run` (default $5.00). Otherwise the call raises
 `SpendCapExceededError` (an `AccountFatalError`, so runners abort the run) and
-nothing is sent. Self-served routes (local, SLURM) are never capped.
+nothing is sent. Self-served routes (local, SLURM) are never capped. A
+blocking native batch's estimate moves onto the batch once the provider
+accepts it, so it stays counted if the call then fails, until a harvest
+settles it. An `api_params` model other than the service's row is refused.
 
 ```bash
 LLM_UTILS_MAX_USD_PER_RUN=40 python run_sweep.py   # an approved larger run

@@ -41,6 +41,7 @@ from . import config
 from .claude_api_policy import ALLOW_ENV as CLAUDE_API_ALLOW_ENV, claude_api_allowed
 from .constants import OPENAI_API_URL, OPENROUTER_API_URL, TYPESAFE_API_URL
 from .llm_model import LLMModel, Provider
+from .prc_endpoint_policy import ALLOW_ENV as PRC_ALLOW_ENV, is_prc_route, prc_endpoints_allowed
 
 ANTHROPIC_MODELS_URL = "https://api.anthropic.com/v1/models"
 GOOGLE_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -157,6 +158,9 @@ def _bedrock_credentials() -> Tuple[bool, str]:
 
 def _config_status(model: LLMModel) -> Tuple[bool, str]:
     p = model.provider
+    if is_prc_route(model) and not prc_endpoints_allowed():
+        # Inference on this route is refused before dispatch in this process.
+        return False, f"mainland-China endpoints are off in this process ({PRC_ALLOW_ENV} is not 1)"
     if p is Provider.ANTHROPIC and not claude_api_allowed():
         return False, f"Anthropic API calls are off in this process ({CLAUDE_API_ALLOW_ENV} is not 1)"
     if p is Provider.BEDROCK:

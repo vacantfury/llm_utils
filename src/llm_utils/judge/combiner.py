@@ -52,6 +52,13 @@ def judge_settings(**overrides: Any) -> Dict[str, Any]:
     return out
 
 
+def _umask() -> int:
+    """The process umask (read by setting and restoring it)."""
+    current = os.umask(0o022)
+    os.umask(current)
+    return current
+
+
 @dataclass(frozen=True)
 class Decision:
     """One decision: the top label, its probability, the band it lands in
@@ -219,9 +226,16 @@ class Combiner:
     def save(self, path: Union[str, Path]) -> None:
         """Write the combiner to ``path``: serialized in full to a temporary
         file beside it, then swapped in, so a crash or a failed write leaves
-        any combiner already saved there intact."""
+        any combiner already saved there intact. An existing file keeps its
+        permissions; a new one gets the mode the caller's umask gives a new
+        file. A symlink at ``path`` stays a link: the file it points to is
+        the one replaced."""
         text = yaml.safe_dump(self.to_dict(), sort_keys=False, allow_unicode=True)
-        target = Path(path)
+        target = Path(os.path.realpath(path))
+        if target.exists():
+            mode = target.stat().st_mode & 0o7777
+        else:
+            mode = 0o666 & ~_umask()
         fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp",
                                    dir=target.parent)
         try:
@@ -229,7 +243,7 @@ class Combiner:
                 fh.write(text)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.chmod(tmp, target.stat().st_mode & 0o777 if target.exists() else 0o644)
+            os.chmod(tmp, mode)
             os.replace(tmp, target)
         except BaseException:
             try:

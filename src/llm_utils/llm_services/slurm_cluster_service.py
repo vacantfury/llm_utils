@@ -15,7 +15,7 @@ from openai import AsyncOpenAI
 from .. import config
 from ..base_llm_service import (
     BaseLLMService, _backoff_seconds, is_rate_limit_error, make_mechanism_error,
-    text_or_empty_output,
+    personal_data_declared, text_or_empty_output,
 )
 from ..llm_model import LLMModel
 from ..media_utils import encode_image_to_b64
@@ -78,6 +78,33 @@ class SlurmClusterService(BaseLLMService):
             + settings["decode_seconds_per_token"] * max_tokens
         )
         return httpx2.Timeout(600.0, connect=60.0, read=read_seconds)
+
+    def _resolved_destination(self, call_kwargs: dict):
+        """Self-served by registration; the endpoint itself is acquired per
+        call and checked before any request (``_require_self_served``)."""
+        return "self", "endpoint checked when acquired"
+
+    @staticmethod
+    def _require_self_served(endpoint: str) -> None:
+        """For a call declared to carry personal data: refuse (before any
+        request) an endpoint whose host is neither loopback nor listed in
+        ``slurm_cluster.self_served_hosts``."""
+        import ipaddress
+        from urllib.parse import urlsplit
+        from ..exceptions import RetentionPolicyError
+        try:
+            host = (urlsplit(str(endpoint)).hostname or "").lower()
+        except ValueError:
+            host = ""
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = host == "localhost"
+        listed = {str(h).lower() for h in (config.get("slurm_cluster.self_served_hosts") or [])}
+        if not host or not (loopback or host in listed):
+            raise RetentionPolicyError(
+                f"personal data refused: SLURM endpoint host {host!r} is not self-served "
+                f"(loopback, or listed in slurm_cluster.self_served_hosts). Nothing was sent.")
 
     def _make_async_client(self, server_url: str) -> AsyncOpenAI:
         return AsyncOpenAI(
@@ -234,6 +261,8 @@ class SlurmClusterService(BaseLLMService):
         extra_params = kwargs.get("api_params")
         endpoint = self.server_manager.acquire_endpoint(self.model.model_id)
         try:
+            if personal_data_declared():
+                self._require_self_served(endpoint)
             prepared = [
                 (cid, self._format_conversation(msgs, system_message))
                 for cid, msgs in conversations

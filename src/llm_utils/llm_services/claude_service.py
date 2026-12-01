@@ -20,7 +20,7 @@ from anthropic import Anthropic
 
 from ..base_llm_service import (
     BaseLLMService, make_mechanism_error, redact_secrets, require_row_provider,
-    require_unique_ids, text_or_empty_output,
+    require_unique_ids, same_endpoint, text_or_empty_output,
 )
 from ..claude_api_policy import require_claude_api_allowed
 from ..usage_callback import STATUS_TIMEOUT
@@ -36,6 +36,9 @@ logger = get_logger(__name__)
 # means VISIBLE text, so grant this much extra for the thinking share.
 # (Same convention as GoogleService.)
 _THINKING_HEADROOM = 8192
+
+# The endpoint Anthropic rows register (the SDK's default base URL).
+_ANTHROPIC_API_URL = "https://api.anthropic.com"
 
 
 def _extract_text(message) -> str:
@@ -112,6 +115,14 @@ class ClaudeService(BaseLLMService):
 
     def _supports_native_batch(self) -> bool:
         return True
+
+    def _resolved_destination(self, call_kwargs: dict):
+        """The registered endpoint's jurisdiction when the client really
+        sends there (no base-URL override from the environment)."""
+        actual = str(getattr(self.client, "base_url", ""))
+        if not same_endpoint(actual, _ANTHROPIC_API_URL):
+            return None, f"client base URL {actual!r} is not the registered {_ANTHROPIC_API_URL!r}"
+        return self.PROVIDER.jurisdiction, f"registered endpoint {_ANTHROPIC_API_URL}"
 
     def _output_budget(self, max_tokens: int) -> int:
         """Effective max_tokens: always-thinking models (Opus 5 / Fable 5)
@@ -282,10 +293,10 @@ class ClaudeService(BaseLLMService):
             raise
 
     def _poll_until_done(self, batch):
+        # The spend hold already moved onto the batch at submission.
         elapsed = 0
         while batch.processing_status != "ended":
             if elapsed >= self.batch_timeout:
-                self._hold_running_batch(batch.id)
                 raise TimeoutError(
                     f"Claude batch {batch.id} not done after "
                     f"{self.batch_timeout}s — it keeps running server-side; "
@@ -316,29 +327,34 @@ class ClaudeService(BaseLLMService):
             lambda: list(self.client.messages.batches.results(batch.id)),
             label=f"Anthropic batches.results ({batch.id})",
         )
+        def claim(item: Any) -> bool:
+            # Each item is recorded once per run, whichever harvest (or
+            # failed earlier attempt) reaches it first.
+            return record_usage and self._claim_batch_item(batch.id, item)
+
         for entry in entries:
             cid = entry.custom_id
             result = entry.result
             if result.type == "succeeded":
                 msg = result.message
                 text = _text_or_empty(msg)
-                if record_usage and hasattr(msg, "usage") and msg.usage:
+                if hasattr(msg, "usage") and msg.usage and claim(cid):
                     in_tok = msg.usage.input_tokens or 0
                     out_tok = msg.usage.output_tokens or 0
                     # Batches API bills at half the realtime list price,
-                    # priced as the model the item ran (not this harvester's row).
+                    # priced and labeled as the model the item ran (not this
+                    # harvester's row).
+                    priced = self._priced_model(getattr(msg, "model", None))
                     cost = self._call_cost(
-                        in_tok, out_tok,
-                        self._priced_model(getattr(msg, "model", None)),
-                        self.BATCH_COST_DISCOUNT)
-                    self._record_usage(in_tok, out_tok, cost, is_test)
+                        in_tok, out_tok, priced, self.BATCH_COST_DISCOUNT)
+                    self._record_usage(in_tok, out_tok, cost, is_test, model=priced)
                 results[cid] = text
             else:
                 # Non-"succeeded" item = a real processing failure (errored /
                 # expired / canceled). Content refusals come back as
                 # type="succeeded" with refusal text, so this is a mechanism error.
                 detail = getattr(result, "error", None)
-                if record_usage:
+                if claim(cid):
                     self._record_failure(
                         f"batch_{result.type}",
                         status=STATUS_TIMEOUT if result.type == "expired" else None,
@@ -365,6 +381,7 @@ class ClaudeService(BaseLLMService):
         Overrides the base (which funnels singles through `batch_chat`) to
         skip the routing estimate entirely: an interactive single call always
         goes realtime."""
+        self._check_model_override(self.api_params, kwargs.get("api_params"))
         return self._realtime_one(
             self._format_conversation([(prompt, None)]),
             system_message,
@@ -385,6 +402,7 @@ class ClaudeService(BaseLLMService):
         max_tokens = kwargs.get("max_tokens", self.max_tokens)
         extra = kwargs.get("api_params")
         require_unique_ids(conversations)
+        self._check_model_override(self.api_params, extra)
 
         # Per-item formatting guard: one unreadable image path must fail that
         # item, not the whole call (and it fails before any spend).
@@ -401,12 +419,15 @@ class ClaudeService(BaseLLMService):
                 tuple_view(conversations), max_tokens, self._output_hint(kwargs)):
             batch = self._submit_batch(
                 prepared, system_message, temperature, max_tokens, extra)
+            # Accepted: the spend hold now stays on the batch until it is
+            # harvested, whatever happens below.
+            self._hold_running_batch(batch.id)
             batch = self._poll_until_done(batch)
-            results_map = self._collect_results(
-                batch, is_test, record_usage=self._claim_batch_record(batch.id))
+            results_map = self._collect_results(batch, is_test)
             for cid, _ in prepared:
-                if cid not in results_map:
+                if cid not in results_map and self._claim_batch_item(batch.id, cid):
                     self._record_failure("batch_missing", is_test=is_test)
+            self._settle_running_batch(batch.id)
         elif prepared:
             logger.info(
                 f"Sending {len(prepared)} realtime requests "
@@ -446,6 +467,7 @@ class ClaudeService(BaseLLMService):
         """One prompt → one `output_schema` instance via `messages.parse`
         (real-time, not batch). Raises on API failure after retries; returns
         None when the model's output failed schema validation."""
+        self._check_model_override(self.api_params, kwargs.get("api_params"))
         params = self._build_request_params(
             self._format_conversation([(prompt, None)]),
             system_message,
@@ -485,6 +507,7 @@ class ClaudeService(BaseLLMService):
     ) -> str:
         """Submit a batch WITHOUT waiting; returns the provider batch id.
         Always uses the native Batches API regardless of job size."""
+        self._check_model_override(self.api_params, kwargs.get("api_params"))
         prepared = [
             (cid, self._format_conversation(msgs))
             for cid, msgs in conversations
@@ -514,9 +537,9 @@ class ClaudeService(BaseLLMService):
         Failed entries come back as mechanism-error strings; results arrive in
         PROVIDER order (only the batch id is known here, so input order cannot
         be reconstructed — match by your own ids). Usage/cost is recorded for
-        succeeded entries the FIRST time this process harvests a given batch
-        id (from any instance or thread); repeat harvests of the same id return
-        results without re-recording.
+        succeeded entries, labeled with the model each ran, once per item per
+        process (from any instance, thread, retry or the blocking
+        ``batch_chat``); repeat harvests return results without re-recording.
         (A harvest from a *different* process records again — persist ledger
         state accordingly.)"""
         batch = self._retry_rate_limit_sync(
@@ -525,11 +548,5 @@ class ClaudeService(BaseLLMService):
         )
         if batch.processing_status != "ended":
             return None
-        record = self._claim_batch_record(batch_id)
-        try:
-            results_map = self._collect_results(batch, is_test, record_usage=record)
-        except BaseException:
-            if record:
-                self._release_batch_record(batch_id)
-            raise
+        results_map = self._collect_results(batch, is_test)
         return list(results_map.items())

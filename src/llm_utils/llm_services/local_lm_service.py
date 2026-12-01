@@ -97,6 +97,10 @@ class LocalLMService(BaseLLMService):
         logger.info("Model loaded successfully")
         self._warned_images = False
 
+    def _resolved_destination(self, call_kwargs: dict):
+        """Inference runs in this process."""
+        return "self", "in-process local model"
+
     def _detect_device(self) -> str:
         """Detect best available device."""
         if self.torch.cuda.is_available():
