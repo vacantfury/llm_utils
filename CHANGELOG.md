@@ -5,6 +5,8 @@ semver: MAJOR = breaking seam change · MINOR = new capability · PATCH = fix.
 
 ## [Unreleased]
 
+## v11.0.0 — 2026-11-30 (MAJOR: one empty-output value on every provider)
+
 **Changed (BREAKING, so the next release that carries it is MAJOR):**
 
 - **One empty-output value on every provider.** A call that succeeds but
@@ -58,15 +60,6 @@ semver: MAJOR = breaking seam change · MINOR = new capability · PATCH = fix.
 - **`BEDROCK_CLAUDE_FABLE_5_2`**: `global.anthropic.claude-fable-5-2`, the Bedrock twin,
   with the id Anthropic's model page lists (a global profile, where the earlier
   Fable twins use `us.` profiles). Price UNTRACKED like the other Bedrock Fable rows.
-- Judge backend evaluation accepts `split_strategy="grouped"` with a
-  configurable `group_key` row field, or `split_strategy="time_ordered"`
-  with a configurable `time_key`. Group splits keep groups intact; the
-  chronological mode scores one later holdout and keeps equal timestamps
-  together. Split metadata is checked before backend calls. Random
-  stratified splitting remains the default with the same seeded indices.
-- Judge scores include `recall_per_class` in probability-column order,
-  with zero for labels absent from the test set. Evaluation reports expose
-  mean per-class recall by label in JSON and Markdown.
 
 **Fixed:**
 
@@ -80,6 +73,30 @@ semver: MAJOR = breaking seam change · MINOR = new capability · PATCH = fix.
   `20261123095841`. The Claude block comment now describes prices by profile
   route instead of claiming parity with Anthropic's direct list prices.
 
+- **Bedrock prices for the 19 rows that were UNTRACKED** (USD per million
+  input/output tokens, us-east-1 on-demand): `BEDROCK_CLAUDE_FABLE_5` and
+  `BEDROCK_CLAUDE_FABLE_5_1` $11.00/$55.00 (Geo and In-region rate),
+  `BEDROCK_CLAUDE_FABLE_5_2` $8.00/$40.00 (Global rate), and the open-weight
+  rows (Qwen, DeepSeek, gpt-oss, GLM, Kimi, Mistral, Pixtral, Gemma, Llama)
+  at their list rates. Same AWS public price list and offer versions as the
+  corrections above, read 2026-11-30. No Bedrock row is UNTRACKED now.
+
+## v10.3.0 — 2026-11-25 (MINOR: grouped and time-ordered judge splits)
+
+**Added:**
+
+- Judge backend evaluation accepts `split_strategy="grouped"` with a
+  configurable `group_key` row field, or `split_strategy="time_ordered"`
+  with a configurable `time_key`. Group splits keep groups intact; the
+  chronological mode scores one later holdout and keeps equal timestamps
+  together. Split metadata is checked before backend calls. Random
+  stratified splitting remains the default with the same seeded indices.
+- Judge scores include `recall_per_class` in probability-column order,
+  with zero for labels absent from the test set. Evaluation reports expose
+  mean per-class recall by label in JSON and Markdown.
+
+**Fixed:**
+
 - `SlurmClusterService` derives each request's read timeout from its final
   output budget: by default, 300 seconds for queue/prefill plus 0.1 seconds
   per token (3,576.8 seconds for 32,768 tokens). Both allowances and the
@@ -89,6 +106,8 @@ semver: MAJOR = breaking seam change · MINOR = new capability · PATCH = fix.
   Explicit `api_params["timeout"]` values still win, including None, with
   batch-call values taking precedence over service values. Request timing
   logs expose elapsed time and output tokens for tuning the allowances.
+
+## v10.2.0 — 2026-11-24 (MINOR: forward-ported rows and reasoning levels, additive)
 
 - Forward-port from v8.9.0 on the 8.x maintenance line. **Two rows** on `SLURM_CLUSTER`: `LLAVA_V1_5_7B_VLGUARD_CLEAN` and
   `LLAVA_V1_5_7B_VLGUARD_MIXED`, VLGuard's LLaVA-1.5-7B checkpoints as a consumer converts them to the llava-hf layout and
@@ -121,6 +140,12 @@ semver: MAJOR = breaking seam change · MINOR = new capability · PATCH = fix.
   `SLURM_CLUSTER`.
 
 With `api_params` unset every Google and Claude request is built as before.
+
+**Added:**
+
+- **`GPT_6_1_TERRA`**: `gpt-6.1-terra` on `OPENAI`, $1/$5 per MTok, with the
+  existing GPT reasoning quirks. Registry-only, additive. (This entry was
+  written at v11.0.0; the v10.2.0 tag shipped without a changelog entry.)
 
 ## v10.1.0 — 2026-11-11 (MINOR: ordered message parts, additive)
 
