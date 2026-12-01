@@ -46,7 +46,7 @@ device-management layer). History: `docs/decisions/`.
 Tasks live in this repo's task store (truth: datastore `data/llm_utils/llm_utils.sqlite`); read them with
 `uv run --project ~/oikos/infrastructure/datastore python -m datastore task list` from the repo root; write only
 through the same command's store verbs (task-management standard). There is no TODO.md; the owner's view is the work
-board. Finished items move to the owner's central task archive. The repo is registered in the owner's hub task
+board. A closed item stays in this store with its closing record. The repo is registered in the owner's hub task
 registry.
 
 ## Commands
