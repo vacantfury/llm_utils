@@ -15,13 +15,18 @@ import random
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, asdict
-from typing import Any, Awaitable, Callable, List, Optional, Tuple, TypeVar
+from enum import Enum
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, List, Optional, Tuple, TypeVar
 
 from ._logging import get_logger
+from . import config as _config
 from . import spend as _spend
 from . import usage_callback as _usage_callback
 from .prc_endpoint_policy import require_prc_allowed
 from .llm_model import ModelQuirk
+
+if TYPE_CHECKING:  # annotation only (get_account_status)
+    from .account_status import AccountStatus
 
 logger = get_logger(__name__)
 
@@ -190,6 +195,91 @@ def strip_mechanism_error(response: str) -> str:
     if is_mechanism_error(response):
         return response[len(MECHANISM_ERROR_SENTINEL):]
     return response
+
+
+# ---------------------------------------------------------------------------
+# Empty output
+# ---------------------------------------------------------------------------
+# A call that SUCCEEDED but produced no visible text (a provider content
+# filter or safety block, an output budget spent before any visible text, a
+# model that answered nothing) returns an ``EmptyOutput``: a ``str`` whose
+# value is "" on every provider, carrying the provider's own finish/stop/block
+# reason as ``.reason``. It is not a mechanism error (the call worked); what
+# an empty output MEANS (a refusal, a truncation) is the consumer's call, read
+# from the reason, never from the text.
+#
+# Earlier releases had each provider return its own placeholder text ("" on Claude,
+# "[Empty response]" on Google, "[LLM response filtered out due to: X]" on
+# OpenAI-compatible, Bedrock and vLLM routes). Config key
+# ``empty_output.legacy_placeholders: true`` brings those texts back for a
+# consumer that must reproduce earlier runs; the reason is attached either way.
+
+EMPTY_OUTPUT_UNKNOWN_REASON = "unknown"
+
+
+class EmptyOutput(str):
+    """An empty model output: ``""`` (or the legacy placeholder text when
+    ``empty_output.legacy_placeholders`` is on) with ``.reason``, the
+    provider's finish/stop/block reason as a plain string (``"unknown"`` when
+    the provider gave none). Compares, hashes, serializes and strips like the
+    plain string it holds; string operations return plain ``str`` (the reason
+    does not survive them), so read the reason from the returned value."""
+
+    reason: str
+
+    def __new__(cls, reason: str = EMPTY_OUTPUT_UNKNOWN_REASON, text: str = ""):
+        obj = super().__new__(cls, text)
+        obj.reason = reason
+        return obj
+
+    def __reduce__(self):
+        return (EmptyOutput, (self.reason, str(self)))
+
+
+def is_empty_output(response: Any) -> bool:
+    """True iff ``response`` is an empty model output (a successful call that
+    produced no visible text)."""
+    return isinstance(response, EmptyOutput)
+
+
+def empty_output_reason(response: Any) -> Optional[str]:
+    """The provider's finish/stop/block reason of an empty output, or None
+    when ``response`` is not one."""
+    return response.reason if isinstance(response, EmptyOutput) else None
+
+
+def _reason_name(reason: Any) -> str:
+    """A provider reason as a plain string: an enum by its name (Google's
+    ``FinishReason.SAFETY`` -> ``"SAFETY"``), None as ``"unknown"``."""
+    if reason is None:
+        return EMPTY_OUTPUT_UNKNOWN_REASON
+    name = getattr(reason, "name", None)
+    if isinstance(reason, Enum) and isinstance(name, str):
+        return name
+    text = str(reason)
+    return text or EMPTY_OUTPUT_UNKNOWN_REASON
+
+
+def text_or_empty_output(
+    text: Optional[str],
+    reason: Any,
+    legacy_text: str = "",
+    legacy_blank_only: bool = False,
+) -> str:
+    """``text`` when it holds visible characters, else an ``EmptyOutput``
+    carrying ``reason``. Services call this on every successful response.
+
+    ``legacy_text`` is the route's earlier placeholder, returned only under
+    ``empty_output.legacy_placeholders``. ``legacy_blank_only`` keeps a
+    route's earlier emptiness test in that mode: routes that only replaced a falsy text
+    (Claude, Google, local) pass whitespace-only text through unchanged.
+    """
+    if text and text.strip():
+        return text
+    legacy = bool(_config.get("empty_output.legacy_placeholders"))
+    if legacy and legacy_blank_only and text:
+        return text
+    return EmptyOutput(_reason_name(reason), legacy_text if legacy else "")
 
 
 def _backoff_seconds(attempt: int, base: float = 2.0, max_wait: float = 60.0) -> float:

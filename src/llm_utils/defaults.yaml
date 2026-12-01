@@ -14,6 +14,18 @@ routes:
   # reason string names the timeout).
   probe_timeout_s: 10.0
 
+empty_output:
+  # A successful call with no visible text returns an EmptyOutput: "" on every
+  # provider, with the provider's finish/stop/block reason on `.reason`
+  # (llm_utils.empty_output_reason). true restores each route's earlier
+  # placeholder text instead of "" ("[Empty response]" on Google, "[LLM
+  # response filtered out due to: X]" on OpenAI-compatible, Bedrock and vLLM
+  # routes, "" on Claude and local), still carrying the reason. Tuning path:
+  # set true only in a project that must reproduce runs recorded with those
+  # texts (a judge that sends them to the model instead of treating "" as
+  # empty counts them differently); new work reads the reason.
+  legacy_placeholders: false
+
 slurm_cluster:
   # Existing default output budget, now also the timeout fallback when both
   # request and service max_tokens are None. A service's max_tokens overrides

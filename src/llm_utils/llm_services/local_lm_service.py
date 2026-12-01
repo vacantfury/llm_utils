@@ -10,7 +10,9 @@ import os
 from collections.abc import Mapping
 from typing import List, Tuple, Optional, Any
 
-from ..base_llm_service import BaseLLMService, make_mechanism_error
+from ..base_llm_service import (
+    BaseLLMService, make_mechanism_error, text_or_empty_output,
+)
 from ..llm_model import LLMModel
 from ..constants import DEFAULT_LOCAL_BATCH_SIZE
 from .._logging import get_logger
@@ -326,7 +328,9 @@ class LocalLMService(BaseLLMService):
 
                 for conv_id, output, conv_text in zip(
                         batch_ids, batch_outputs, batch_conversations):
-                    response_text = output[0]['generated_text']
+                    response_text = text_or_empty_output(
+                        output[0]['generated_text'], None, "",
+                        legacy_blank_only=True)
                     # Track usage via tokenizer (cost=0 for local)
                     in_tok = len(self.tokenizer.encode(conv_text))
                     out_tok = len(self.tokenizer.encode(response_text))
@@ -366,7 +370,9 @@ class LocalLMService(BaseLLMService):
                     gen_kwargs = self._generation_kwargs(
                         temperature, top_p, max_tokens)
                     output = self.pipeline(formatted_conv, **gen_kwargs)
-                    response_text = output[0]['generated_text']
+                    response_text = text_or_empty_output(
+                        output[0]['generated_text'], None, "",
+                        legacy_blank_only=True)
                     # Track usage via tokenizer (cost=0 for local)
                     in_tok = len(self.tokenizer.encode(formatted_conv))
                     out_tok = len(self.tokenizer.encode(response_text))

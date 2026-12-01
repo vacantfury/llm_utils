@@ -21,7 +21,7 @@ from openai import AsyncOpenAI, OpenAI
 
 from ..base_llm_service import (
     BaseLLMService, _backoff_seconds, is_account_fatal_error, is_rate_limit_error,
-    make_mechanism_error,
+    make_mechanism_error, text_or_empty_output,
 )
 from ..usage_callback import STATUS_TIMEOUT
 from ..llm_model import LLMModel, ModelQuirk
@@ -162,10 +162,9 @@ class OpenAIService(BaseLLMService):
     @staticmethod
     def _extract_response(response) -> str:
         choice = response.choices[0]
-        text = choice.message.content
-        if not text or not text.strip():
-            return f"[LLM response filtered out due to: {choice.finish_reason}]"
-        return text
+        return text_or_empty_output(
+            choice.message.content, choice.finish_reason,
+            f"[LLM response filtered out due to: {choice.finish_reason}]")
 
     # ------------------------------------------------------------------
     # Message formatting
@@ -400,11 +399,11 @@ class OpenAIService(BaseLLMService):
                 if record_usage:
                     self._record_usage(in_tok, out_tok, cost, is_test)
                 choice = body["choices"][0]
-                text = (choice.get("message") or {}).get("content")
-                if not text or not text.strip():
-                    text = (f"[LLM response filtered out due to: "
-                            f"{choice.get('finish_reason')}]")
-                results[cid] = text
+                results[cid] = text_or_empty_output(
+                    (choice.get("message") or {}).get("content"),
+                    choice.get("finish_reason"),
+                    f"[LLM response filtered out due to: "
+                    f"{choice.get('finish_reason')}]")
 
         if batch.error_file_id:
             for entry in self._download_jsonl(batch.error_file_id):

@@ -18,7 +18,9 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 from anthropic import Anthropic
 
-from ..base_llm_service import BaseLLMService, make_mechanism_error
+from ..base_llm_service import (
+    BaseLLMService, make_mechanism_error, text_or_empty_output,
+)
 from ..claude_api_policy import require_claude_api_allowed
 from ..usage_callback import STATUS_TIMEOUT
 from ..llm_model import LLMModel, ModelQuirk
@@ -44,6 +46,14 @@ def _extract_text(message) -> str:
     return "".join(
         block.text for block in message.content if hasattr(block, "text")
     )
+
+
+def _text_or_empty(message) -> str:
+    """The message's visible text, or an ``EmptyOutput`` carrying its
+    ``stop_reason`` (``"refusal"``, ``"max_tokens"``, ...) when it has none."""
+    return text_or_empty_output(
+        _extract_text(message), getattr(message, "stop_reason", None), "",
+        legacy_blank_only=True)
 
 
 class ClaudeService(BaseLLMService):
@@ -237,7 +247,7 @@ class ClaudeService(BaseLLMService):
                 + out_tok * self.model.output_price
             ) / 1_000_000
             self._record_usage(in_tok, out_tok, cost, is_test)
-        return _extract_text(msg)
+        return _text_or_empty(msg)
 
     # ------------------------------------------------------------------
     # Native batch helpers
@@ -311,7 +321,7 @@ class ClaudeService(BaseLLMService):
             result = entry.result
             if result.type == "succeeded":
                 msg = result.message
-                text = _extract_text(msg)
+                text = _text_or_empty(msg)
                 if record_usage and hasattr(msg, "usage") and msg.usage:
                     in_tok = msg.usage.input_tokens or 0
                     out_tok = msg.usage.output_tokens or 0

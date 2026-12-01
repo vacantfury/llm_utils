@@ -5,7 +5,48 @@ semver: MAJOR = breaking seam change · MINOR = new capability · PATCH = fix.
 
 ## [Unreleased]
 
+**Changed (BREAKING, so the next release that carries it is MAJOR):**
+
+- **One empty-output value on every provider.** A call that succeeds but
+  produces no visible text (a content filter or safety block, an output
+  budget spent before any visible text, a model that answered nothing) now
+  returns `""` on every route, as an `EmptyOutput`. Before, each route had its
+  own text: `""` on Claude and local models, `"[Empty response]"` on Google,
+  and `"[LLM response filtered out due to: X]"` on OpenAI, the
+  OpenAI-compatible routes (DeepSeek, Z.AI, xAI, Moonshot, OpenRouter),
+  Bedrock and SLURM-served vLLM. Whitespace-only text now counts as empty on
+  every route too (OpenAI, Bedrock and vLLM already did this; Claude, Google
+  and local now do).
+- **Reading the reason.** `llm_utils.empty_output_reason(response)` returns
+  the provider's own reason as a plain string, or None when the response is
+  not empty: Claude `stop_reason` (`"refusal"`, `"max_tokens"`, ...); Google
+  the first candidate's `finish_reason` name (`"SAFETY"`, `"RECITATION"`,
+  `"MAX_TOKENS"`, ...), or the prompt's `block_reason` name
+  (`"PROHIBITED_CONTENT"`, ...) when the prompt itself was blocked; OpenAI,
+  the compatible routes and vLLM `finish_reason` (`"content_filter"`,
+  `"length"`, ...); Bedrock `stopReason` (`"guardrail_intervened"`, ...).
+  The value is `"unknown"` when the provider gave none, and always on local
+  models. `llm_utils.is_empty_output(response)` tells an empty output apart
+  from text, and `response.reason` holds the same value. An empty output is
+  not a mechanism error (`is_mechanism_error` stays False): the call worked.
+  Whether it is a refusal is for the consumer to decide from the reason.
+  `EmptyOutput` is a `str`, so it compares, hashes, strips and
+  JSON-serializes as `""`, and pickles with its reason. String operations
+  return a plain `str`, so read the reason from the returned value before
+  transforming it.
+- **The old texts stay available.** Setting
+  `empty_output: {legacy_placeholders: true}` in a project's `llm_utils.yaml`
+  (or `llm_utils.config.configure(empty_output={"legacy_placeholders": True})`)
+  brings back each route's earlier text and its earlier emptiness test
+  exactly. The reason is attached in that mode too. A consumer whose judge
+  treats only `""` as empty, and sends the old texts to the model, counts
+  Google and OpenAI-family empty outputs differently after this change. To
+  reproduce earlier runs, set the switch before moving to this release.
+
 **Added:**
+
+- `EmptyOutput`, `is_empty_output`, `empty_output_reason` on the public seam,
+  and the config key `empty_output.legacy_placeholders` (default `false`).
 
 - **`CLAUDE_FABLE_5_2`**: `claude-fable-5-2` on `ANTHROPIC`, released 2026-11-09 as
   Fable 5.1's successor. $8/$40 per MTok (cache read $0.20, cache write $10 for

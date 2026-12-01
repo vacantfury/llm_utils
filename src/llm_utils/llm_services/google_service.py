@@ -22,7 +22,9 @@ except ImportError:  # pragma: no cover
     PIL = None
 import google.genai as genai
 
-from ..base_llm_service import BaseLLMService, make_mechanism_error
+from ..base_llm_service import (
+    BaseLLMService, make_mechanism_error, text_or_empty_output,
+)
 from ..usage_callback import STATUS_TIMEOUT
 from ..llm_model import LLMModel, ModelQuirk
 from .._logging import get_logger
@@ -51,6 +53,19 @@ def _usage_tokens(um) -> Tuple[int, int]:
     out_tok = (getattr(um, "candidates_token_count", 0) or 0) + (
         getattr(um, "thoughts_token_count", 0) or 0)
     return in_tok, out_tok
+
+
+def _google_empty_reason(resp) -> Any:
+    """Why a response has no text: the first candidate's ``finish_reason``
+    (``SAFETY``, ``RECITATION``, ``MAX_TOKENS``, ...), else the prompt's
+    ``block_reason`` when the prompt itself was blocked, else None."""
+    candidates = getattr(resp, "candidates", None) or []
+    if candidates:
+        reason = getattr(candidates[0], "finish_reason", None)
+        if reason is not None:
+            return reason
+    feedback = getattr(resp, "prompt_feedback", None)
+    return getattr(feedback, "block_reason", None) if feedback else None
 
 
 class GoogleService(BaseLLMService):
@@ -211,7 +226,9 @@ class GoogleService(BaseLLMService):
                 + out_tok * self.model.output_price
             ) / 1_000_000
             self._record_usage(in_tok, out_tok, cost, is_test)
-        return resp.text if resp.text else "[Empty response]"
+        return text_or_empty_output(
+            resp.text, _google_empty_reason(resp), "[Empty response]",
+            legacy_blank_only=True)
 
     # ------------------------------------------------------------------
     # Native batch helpers
@@ -346,7 +363,9 @@ class GoogleService(BaseLLMService):
                 continue
             if inline_resp.response:
                 resp = inline_resp.response
-                text = resp.text if resp.text else "[Empty response]"
+                text = text_or_empty_output(
+                    resp.text, _google_empty_reason(resp), "[Empty response]",
+                    legacy_blank_only=True)
 
                 if hasattr(resp, "usage_metadata") and resp.usage_metadata:
                     in_tok, out_tok = _usage_tokens(resp.usage_metadata)
@@ -359,8 +378,8 @@ class GoogleService(BaseLLMService):
                         self._record_usage(in_tok, out_tok, cost, is_test)
             else:
                 # No inline response = the item errored (a content/safety block
-                # instead returns a response with empty text → "[Empty response]"
-                # above, kept as a refusal). So this is a mechanism failure.
+                # instead returns a response with empty text, an EmptyOutput
+                # above). So this is a mechanism failure.
                 detail = getattr(inline_resp, "error", None)
                 if record_usage:
                     self._record_failure("batch_item_error", is_test=is_test)

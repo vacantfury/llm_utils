@@ -27,6 +27,9 @@ from .base_llm_service import (
     is_mechanism_error,
     make_mechanism_error,
     strip_mechanism_error,
+    EmptyOutput,
+    is_empty_output,
+    empty_output_reason,
 )
 from .llm_service_factory import LLMServiceFactory
 from .claude_api_policy import (
@@ -142,6 +145,11 @@ __all__ = [
     'is_mechanism_error',
     'make_mechanism_error',
     'strip_mechanism_error',
+
+    # Empty output (a successful call with no visible text, reason attached)
+    'EmptyOutput',
+    'is_empty_output',
+    'empty_output_reason',
 
     # Exceptions
     'FatalModelError',

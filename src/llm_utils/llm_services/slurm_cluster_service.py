@@ -15,6 +15,7 @@ from openai import AsyncOpenAI
 from .. import config
 from ..base_llm_service import (
     BaseLLMService, _backoff_seconds, is_rate_limit_error, make_mechanism_error,
+    text_or_empty_output,
 )
 from ..llm_model import LLMModel
 from ..media_utils import encode_image_to_b64
@@ -167,10 +168,10 @@ class SlurmClusterService(BaseLLMService):
                     response = await client.chat.completions.create(**params)
 
                     choice = response.choices[0]
-                    text = choice.message.content or ""
-                    if not text.strip():
-                        text = (f"[LLM response filtered out due to: "
-                                f"{choice.finish_reason}]")
+                    text = text_or_empty_output(
+                        choice.message.content, choice.finish_reason,
+                        f"[LLM response filtered out due to: "
+                        f"{choice.finish_reason}]")
 
                     logprobs: Optional[dict] = None
                     if top_logprobs is not None:

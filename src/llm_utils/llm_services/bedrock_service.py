@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 from ..base_llm_service import (
     BaseLLMService, _backoff_seconds, is_account_fatal_error, is_rate_limit_error,
-    make_mechanism_error,
+    make_mechanism_error, text_or_empty_output,
 )
 from ..exceptions import FatalModelError, InvalidCredentialError
 from ..llm_model import LLMModel
@@ -186,10 +186,9 @@ class BedrockService(BaseLLMService):
         except (KeyError, TypeError) as e:
             return make_mechanism_error(f"bedrock response parse error: {e}")
         text = "\n".join(b["text"] for b in blocks if isinstance(b, dict) and "text" in b)
-        if not text.strip():
-            stop = response.get("stopReason", "unknown")
-            return f"[LLM response filtered out due to: {stop}]"
-        return text
+        stop = response.get("stopReason", "unknown")
+        return text_or_empty_output(
+            text, stop, f"[LLM response filtered out due to: {stop}]")
 
     # ------------------------------------------------------------------
     # Async execution
