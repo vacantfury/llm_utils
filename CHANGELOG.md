@@ -5,6 +5,16 @@ semver: MAJOR = breaking seam change · MINOR = new capability · PATCH = fix.
 
 ## [Unreleased]
 
+## v11.0.1 — 2026-11-30 (PATCH: empty-output reads tolerate a missing finish_reason)
+
+**Fixed:**
+
+- The OpenAI and SLURM-served vLLM routes read a response's `finish_reason`
+  only if it has one, as they did before v11.0.0; a response without it no
+  longer fails as a vLLM API error.
+- The v11.0.0 entry for `BEDROCK_CLAUDE_FABLE_5_2` said its price was
+  untracked; it has carried a price since v11.0.0's Bedrock price fill.
+
 ## v11.0.0 — 2026-11-30 (MAJOR: one empty-output value on every provider)
 
 **Changed (BREAKING, so the next release that carries it is MAJOR):**
@@ -59,7 +69,7 @@ semver: MAJOR = breaking seam change · MINOR = new capability · PATCH = fix.
   Facts read from Anthropic's pricing and model pages on 2026-11-30.
 - **`BEDROCK_CLAUDE_FABLE_5_2`**: `global.anthropic.claude-fable-5-2`, the Bedrock twin,
   with the id Anthropic's model page lists (a global profile, where the earlier
-  Fable twins use `us.` profiles). Price UNTRACKED like the other Bedrock Fable rows.
+  Fable twins use `us.` profiles). Priced with the other Bedrock rows (below).
 
 **Fixed:**
 

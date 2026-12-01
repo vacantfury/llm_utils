@@ -168,10 +168,11 @@ class SlurmClusterService(BaseLLMService):
                     response = await client.chat.completions.create(**params)
 
                     choice = response.choices[0]
+                    # Read as before 5faec60: a response may carry no finish_reason.
+                    reason = getattr(choice, "finish_reason", None)
                     text = text_or_empty_output(
-                        choice.message.content, choice.finish_reason,
-                        f"[LLM response filtered out due to: "
-                        f"{choice.finish_reason}]")
+                        choice.message.content, reason,
+                        f"[LLM response filtered out due to: {reason}]")
 
                     logprobs: Optional[dict] = None
                     if top_logprobs is not None:

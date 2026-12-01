@@ -162,9 +162,10 @@ class OpenAIService(BaseLLMService):
     @staticmethod
     def _extract_response(response) -> str:
         choice = response.choices[0]
+        reason = getattr(choice, "finish_reason", None)
         return text_or_empty_output(
-            choice.message.content, choice.finish_reason,
-            f"[LLM response filtered out due to: {choice.finish_reason}]")
+            choice.message.content, reason,
+            f"[LLM response filtered out due to: {reason}]")
 
     # ------------------------------------------------------------------
     # Message formatting

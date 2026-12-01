@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from llm_utils import LLMModel, is_mechanism_error
+from llm_utils import LLMModel, empty_output_reason, is_mechanism_error
 from llm_utils.llm_services import OpenAIService
 
 
@@ -83,12 +83,14 @@ class TestCollectResults:
         assert results["a"] == "ALPHA"
         assert is_mechanism_error(results["b"])
 
-    def test_filtered_empty_content_gets_placeholder(self, monkeypatch, service):
+    def test_filtered_empty_content_is_empty_output(self, monkeypatch, service):
+        # llm_utils:t5 (v11.0.0): an empty output is "" with the provider's reason, not placeholder text.
         entry = _ok_entry("a", "")
         entry["response"]["body"]["choices"][0]["finish_reason"] = "content_filter"
         _patch_files(monkeypatch, service, {"out-1": [entry]}, [])
         results = service._collect_results(_batch(), is_test=False)
-        assert "filtered out" in results["a"]
+        assert results["a"] == ""
+        assert empty_output_reason(results["a"]) == "content_filter"
 
 
 class TestBatchChatMissingIdFill:
