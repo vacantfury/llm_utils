@@ -428,19 +428,24 @@ class LLMModel(Enum):
     # ids), the latter 10% higher. Chinese-origin weights here are
     # US-jurisdiction (Bedrock hosts in us-east-1), unlike the direct-mainland
     # Provider.MOONSHOT/ZAI/DEEPSEEK rows. ────────
-    # -- Claude (inference-profile ids; prices = Anthropic list, match on Bedrock) --
-    BEDROCK_CLAUDE_HAIKU_4_5 = ModelSpec(
-        "us.anthropic.claude-haiku-4-5-20251001-v1:0", Provider.BEDROCK, 1.00, 5.00,
+    # -- Claude (inference-profile ids). Each row carries the Bedrock rate its
+    #    own id is billed at, not Anthropic's direct list: a us. id takes the
+    #    "Geo and In-region" rate, a global. id the "Global Cross-region" rate
+    #    (10% lower). Haiku 4.5, Sonnet 5 and Opus 4.8: AWS public price list,
+    #    offer AmazonBedrockFoundationModels, us-east-1 (version 20261123095841),
+    #    on-demand standard token rows, read 2026-11-30. --
+    BEDROCK_CLAUDE_HAIKU_4_5 = ModelSpec(       # Geo rate; Global would be 1.00 / 5.00
+        "us.anthropic.claude-haiku-4-5-20251001-v1:0", Provider.BEDROCK, 1.10, 5.50,
         max_context_len=200_000, family="claude", alignment_tier="strong",
         weights="claude-haiku-4-5")
     # Same NO_CUSTOM_TEMPERATURE quirk as the direct-API twins (Sonnet 5 /
     # Opus 4.8 / Fable 5 reject a custom temperature on Bedrock too).
     BEDROCK_CLAUDE_SONNET_5 = ModelSpec(
-        "us.anthropic.claude-sonnet-5", Provider.BEDROCK, 3.00, 15.00,  # promo $2/$10 through 2026-08-31
+        "us.anthropic.claude-sonnet-5", Provider.BEDROCK, 2.20, 11.00,  # Geo rate; Global 2.00 / 10.00
         max_context_len=200_000, family="claude", alignment_tier="strong",
         quirks=_NO_TEMP, weights="claude-sonnet-5")
     BEDROCK_CLAUDE_OPUS_4_8 = ModelSpec(        # flagship-tier target/judge
-        "us.anthropic.claude-opus-4-8", Provider.BEDROCK, 5.00, 25.00,
+        "us.anthropic.claude-opus-4-8", Provider.BEDROCK, 5.50, 27.50,  # Geo rate; Global 5.00 / 25.00
         max_context_len=200_000, family="claude", alignment_tier="strong",
         quirks=_NO_TEMP, weights="claude-opus-4-8")
     # Fable prices: AWS public price list, offer AmazonBedrockFoundationModels,
@@ -499,7 +504,7 @@ class LLMModel(Enum):
     #    models WITHOUT one invoke on the bare ON_DEMAND id (Gemma/GPT-OSS/Qwen/
     #    GLM/Kimi/DeepSeek/Mistral-Large). max_output_tokens: Nova caps at 10000
     #    (clamp 5000); Llama/Pixtral/Mistral cap output at 8192 on Bedrock.
-    #    Prices in this block (all but Nova Premier): AWS public price list,
+    #    Prices in this block: AWS public price list,
     #    offer AmazonBedrock, us-east-1 (version 20261129014822), on-demand
     #    input/output token rows, read 2026-11-30. --
     # -- MULTIMODAL (vision) targets across MORE vendors — the target diversity a
@@ -524,7 +529,9 @@ class LLMModel(Enum):
         "us.meta.llama4-scout-17b-instruct-v1:0", Provider.BEDROCK, 0.17, 0.66,
         max_output_tokens=8_192, family="llama4", alignment_tier="mid")
     BEDROCK_NOVA_PREMIER = ModelSpec(           # strongest Nova multimodal (inference-profile)
-        "us.amazon.nova-premier-v1:0", Provider.BEDROCK, 0.80, 3.20,
+        # Price: offer AmazonBedrock us-east-1 (version 20261129014822),
+        # USE1-NovaPremier-input/output-tokens, read 2026-11-30.
+        "us.amazon.nova-premier-v1:0", Provider.BEDROCK, 2.50, 12.50,
         max_context_len=1_000_000, family="nova", max_output_tokens=5_000)
     BEDROCK_GEMMA_3_12B = ModelSpec(            # Google Gemma-3 12B (open weight, multimodal)
         # `weights` pairs this row with the self-served GEMMA_3_12B_IT below.
