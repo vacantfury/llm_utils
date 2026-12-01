@@ -81,20 +81,27 @@ before any line was written.
 ## 4. The design in one paragraph
 
 Every public entry point opens one logical operation: it resolves the data class, mints `call_id`, reserves spend
-once and refuses early what it can already see. Every physical send then passes through a recording transport that
+once and refuses early what it can already see. Every physical send on a transport the package observes (section 8
+names the ones it does not) then passes through a recording transport that
 resolves the effective destination for that send (model, host, processors, retention), applies the refusal rules
 again with the real facts, durably appends an intent line with a fresh `attempt_id`, sends, and appends the outcome
 under the same id. A required fact that cannot be established refuses. Records never hold content. One store per
-machine holds them, readers ship before writers, and enforcement ships last.
+machine holds them, readers ship before writers, and enforcement ships last. The guarantee that no send leaves
+without its intent line holds for observed transports once enforcement is on; in observe mode a failed intent
+write only warns.
 
 ## 5. The record
 
-Four kinds of line, all in one store. Never content, never a hash of content, never headers or keys.
+Five kinds of line, all in one store. Never content, never a hash of content, never headers or keys.
 
 - `op`: one per logical operation, written at admission.
 - `intent`: one per physical send, written before any external I/O.
 - `outcome`: one per physical send, written after it ends, under the intent's `attempt_id`.
-- `refusal`: one per refusal, at admission or at a send.
+- `refusal`: one per refusal, at admission, at build or at a send. One that stands alone (no operation was
+  admitted) carries the op fields resolved by then: `entry_point`, `launch_point`, `route`, `data_class`,
+  `class_source`.
+- `link`: one per fact learned after an op line was written. Lines are never rewritten, so a batch submission
+  appends `link` with its `call_id` and the `provider_batch_id` once the provider returns it.
 
 An intent and its outcome count as one attempt. An intent with no outcome means the outcome and the bytes sent are
 unknown.
@@ -102,14 +109,14 @@ unknown.
 | name | kinds | type | who sets it | example |
 |---|---|---|---|---|
 | `record_id` | all | str (uuid hex) | writer | `"5b0c9e..."` |
-| `kind` | all | `op` / `intent` / `outcome` / `refusal` | writer | `"intent"` |
+| `kind` | all | `op` / `intent` / `outcome` / `refusal` / `link` | writer | `"intent"` |
 | `ts` | all | str, ISO 8601 UTC, time of writing | writer | `"2026-11-30T15:02:11Z"` |
 | `call_id` | all | str (uuid hex), one per logical operation; null only when a send had no context | entry point | `"a41f..."` |
 | `parent_call_id` | op | str or null: the enclosing operation, or for a harvest the submission | entry point | `"77c2..."` |
 | `attempt_id` | intent, outcome, send-time refusal | str (uuid hex) | recording transport | `"e90d..."` |
 | `request_index` | intent, outcome | int, position in the batch (0 for `chat`) | service request loop | `17` |
 | `attempt` | intent | int, 1-based sends for this request, SDK resends and redirect hops included | recording transport | `3` |
-| `entry_point` | op | str | entry point | `"batch_chat"`, `"harvest_batch_chat"`, `"balance"`, `"build"` |
+| `entry_point` | op, standalone refusal | str | entry point | `"batch_chat"`, `"harvest_batch_chat"`, `"balance"`, `"build"` |
 | `launch_point` | op | str | today's logic (`usage_callback.py:129-136`) | `"evals.run_judge"` |
 | `route` | op, intent | str, provider value | registry | `"openrouter"` |
 | `model` | intent | str, the model the request names after every override | built request parameters | `"z-ai/glm-5"` |
@@ -117,16 +124,16 @@ unknown.
 | `processors` | intent | list of jurisdictions that may read or store the payload, or `["unknown"]` | section 6, rule 2 | `["us"]` |
 | `retention` | intent | `none` / `retains` / `unknown` | section 6, rule 2 | `"none"` |
 | `facts_source` | intent | `registry` / `declared` / `observed` | section 6, rule 2 | `"declared"` |
-| `data_class` | op | `personal` / `nonpersonal` / `public` / `synthetic` / `control` | caller declares; resolved per section 7 | `"public"` |
-| `class_source` | op | `call` / `service` / `process` / `fallback` / `library` | resolver | `"call"` |
+| `data_class` | op; intent when the send has no operation or its class differs from the operation's (a `control` poll inside a batch) | `personal` / `nonpersonal` / `public` / `synthetic` / `control` | caller declares; resolved per section 7 | `"public"` |
+| `class_source` | op; intent wherever it carries `data_class` | `call` / `service` / `process` / `fallback` / `library` | resolver | `"call"` |
 | `residency_need` | op | list of jurisdictions or null | caller declares | `["us"]` |
 | `coverage` | op, intent | `observed` / `unobserved` / `external` (section 8) | recording boundary | `"observed"` |
 | `bytes_attempted` | intent | int or null: request body length when known before sending | recording transport | `18234` |
-| `bytes_sent` | outcome | int or null: the body length once a response arrived; 0 if no connection opened; null when not established | recording transport | `18234` |
+| `bytes_sent` | outcome | int or null: the body length only when the transport itself established that the whole body was written (a response can arrive after a body-write error, so a response alone proves nothing); 0 if no connection opened; null otherwise | recording transport | `18234` |
 | `outcome` | outcome, refusal | `ok` / `error` / `timeout` / `rate_limited` / `cancelled` / `refused` | transport or decision point | `"rate_limited"` |
 | `error_class` | outcome | str or null | recording transport | `"RemoteProtocolError"` |
 | `refusal_rule` | refusal, and outcome in observe mode | str or null (section 6) | decision point | `"prc_class"` |
-| `provider_batch_id` | op | str or null | batch submit and harvest | `"batch_68f..."` |
+| `provider_batch_id` | link (submit), op (harvest, which knows it at admission) | str | batch submit and harvest | `"batch_68f..."` |
 | `is_test` | op | bool | caller (existing flag) | `false` |
 
 The field is `destination_host`, not `host`: the usage record already uses `host` for the literal `"api"`
@@ -135,14 +142,18 @@ The field is `destination_host`, not `host`: the usage record already uses `host
 **Where it is written.** A new module `llm_utils.disclosure` owns one append-only JSONL store per machine, at a fixed
 path the deployment provisions before any writer ships (question 6). The intent line is one `O_APPEND` write under a
 file lock, checked for a short write, and completed before the send starts (question 4 covers whether it is also
-flushed to disk). If the intent write fails, the send does not happen: the operation raises a local
+flushed to disk). A short write or a crash mid-line can leave half a line at the end of the file: before each
+append, under the same lock, the writer checks that the file ends with a newline and closes an incomplete last line
+with one, so the next line stays readable and the reader reports the broken line as one unreadable record. If the intent write fails, the send does not happen: the operation raises a local
 `RecordingUnavailable` error and prints one stderr line, and no record of that refusal can reach the same store. An
 outcome write that fails prints one stderr line and the call's result stands; its intent then reads as unknown. A
 consumer may add sinks with `add_disclosure_sink(fn)`; sinks are extra and can never replace the store. No usage
 hook or usage callback touches this channel, so no hook can make a send unrecorded.
 
-**Reading it.** `llm_utils.disclosure.read(since=...)` returns attempts with each intent paired to its outcome,
-unmatched intents marked unknown, and op lines attached. Consumers read through it rather than parsing the file.
+**Reading it.** `llm_utils.disclosure.read(since=...)` returns operations (with their `link` facts folded in),
+attempts with each intent paired to its outcome and unmatched intents marked unknown, and refusals, including one
+that stands alone: an admission or build refusal has no intent and may have no usage row, and it must still be
+readable. Consumers read through it rather than parsing the file.
 
 ## 6. The decision rules
 
@@ -181,7 +192,9 @@ stops an SDK from retrying a policy refusal as if it were a network fault.
    and allowed for `public` and `synthetic` only under the opt-in (`destination_unknown` otherwise). This keeps the
    opt-in meaning what it means today: this process may talk to mainland hosts with public data.
 7. **Retention and residency.** A `personal` payload to Chinese-origin weights (or weights of unknown origin) needs
-   `retention=none` established; otherwise refused (`retention`). TypeSafe's existing personal-data check is the same
+   `retention=none` established and every processor in the United States, whether or not the caller declared a
+   residency need (the owner's rule names a US host that does not retain); otherwise refused (`retention`, or
+   `residency` for a processor outside the US). TypeSafe's existing personal-data check is the same
    rule on that route and stays. A declared `residency_need` must contain every processor's jurisdiction; an
    `unknown` processor fails it (`residency`).
 8. **Recording.** The intent write must succeed (section 5); otherwise `RecordingUnavailable`, nothing sent.
@@ -234,12 +247,14 @@ default rather than a call-level declaration.
 ## 8. Recording boundaries and coverage
 
 One logical operation is opened at every public entry point: `chat`, `achat`, `batch_chat`,
-`batch_chat_with_logprobs`, `chat_structured`, `submit_batch_chat`, `harvest_batch_chat`, TypeSafe's `evaluate` and
+`batch_chat_with_logprobs`, `chat_structured`, `submit_batch_chat`, `batch_chat_status`, `harvest_batch_chat`,
+TypeSafe's `evaluate` and
 `aevaluate`, `get_account_status`, the route probes, and service construction where it can refuse. Today's
 `_spend_guard` becomes this admission wrapper and is applied to every one of these, which brings Claude's and Google's
 `chat` under the spend cap. A nested entry point joins the enclosing operation instead of opening a new one. A send
 that arrives with no context (a caller using an exposed SDK client directly) is still recorded and decided, with
-`call_id` null and class `fallback`; the transport never mints a fresh `call_id`, which would split retries and drop
+`call_id` null and its class resolved by the fallback (`class_source=fallback`, so `personal` under option A),
+both written on the intent line since there is no op line; the transport never mints a fresh `call_id`, which would split retries and drop
 restrictions.
 
 The recording transport wraps each transport invocation, not request and response event hooks: an event hook never
@@ -264,21 +279,23 @@ is cancelled, or returns and its response stream is closed.
 
 **Self-hosting.** A SLURM or local endpoint counts as `self` only when the deployment declares it: a list of
 self-hosted endpoints (hosts or networks) and the jurisdiction where that hardware sits, read from the environment.
-A URL a server manager returns that is not on the list is `unknown`, so a manager pointing at an outside host cannot
-make a personal request look self-hosted. A declared `residency_need` is checked against the declared placement.
+A URL a server manager returns that is not on the list is resolved like any other host under rule 2: a host the
+package knows keeps that host's facts (a manager returning a known mainland URL is `prc`) and any other is
+`unknown`, so a manager pointing at an outside host cannot make a personal request look self-hosted. A declared `residency_need` is checked against the declared placement.
 
 ## 9. Batches
 
 A batch has two logical operations, possibly on different machines and days, joined by a persisted identity.
 
 - **Submit.** One op line. Its sends are separate attempts: for OpenAI the file upload (whose bytes are the whole
-  batch file) and the batch create; for Claude and Google the one inline create carrying every item. The op line
-  records the provider's batch id once the create returns.
+  batch file) and the batch create; for Claude and Google the one inline create carrying every item. The provider's
+  batch id arrives after the op line is written, so the submit appends a `link` line with it.
 - **Harvest.** One op line whose `parent_call_id` is the submission's `call_id`, found by `provider_batch_id` in the
   store; when the submission ran on another machine, the reader joins by `provider_batch_id` instead. Polls,
   downloads and deletes are `control` attempts under the harvest.
 - **Cost.** Only usage records carry cost. Item usage records carry the harvest's `call_id` and the provider batch id;
-  attempts carry none, so joining item usage to wire attempts through the parent never duplicates cost.
+  attempts carry none. The reader sums item usage per `call_id` before it joins usage to attempts, so two items and
+  three attempts give one cost figure for the operation, never six rows.
 
 ## 10. Pairing with the call ledger
 
@@ -294,7 +311,7 @@ holds one row per logical call with attribution and cost; the store holds attemp
 The usage record gains `call_id`. The store is the one authoritative copy of each attempt and is enumerable per
 machine on its own, without starting from usage rows, because a process with no usage callback, or with a hook that
 replaces it, still writes attempts. The ledger owner's read surface presents the disclosure fields by joining,
-including attempts with no usage row and machines whose store could not be read. Whether the ledger also copies the
+including attempts with no usage row, refusals that stand alone, and machines whose store could not be read. Whether the ledger also copies the
 fields is question 3. The joined estate check over this store and the other boundaries' records (device transfers,
 mail crossings) belongs to the owner's audit layer; those boundaries write their own records with the same field
 names.
@@ -422,3 +439,18 @@ correction. Each was checked against the code before a verdict.
   section 10 corrects it. Cross-repo citations moved to the private consumer record.
 - Rollout correction: accepted. Section 11 reordered: schema and reader, consumers and store, writers in observe
   mode, declarations, enforcement.
+
+**Fixes-only review (the second and last round, same day).** It found the first round's fixes sound in direction and
+asked for these changes, all made in this text:
+- Finding 1: rule 7 now requires US processing for personal data on Chinese-origin weights even with no declared
+  residency need.
+- Finding 3: an incomplete last line is closed before the next append and read as one unreadable record (section 5).
+- Finding 4: `batch_chat_status` joins the entry-point list (section 8).
+- Finding 5: `bytes_sent` is a number only when the transport established the whole body was written (section 5).
+- Finding 8: a `link` line carries the provider's batch id after the op line; item usage is summed per operation
+  before the join (sections 5 and 9).
+- Finding 9: the reader returns refusals that stand alone (sections 5 and 10).
+- New contradictions closed: a known mainland host keeps its jurisdiction when a server manager returns it
+  (section 8); `fallback` is a class source, and an intent carries class and source when it has no operation or
+  differs from it (sections 5 and 8); a standalone refusal may carry `entry_point` (section 5); the overview's
+  guarantee is scoped to observed transports under enforcement (section 4).
