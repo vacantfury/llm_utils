@@ -250,6 +250,107 @@ class LocalLMService(BaseLLMService):
             gen_kwargs['do_sample'] = False
         return gen_kwargs
 
+    def batch_chat_with_logprobs(
+        self,
+        conversations: List[Tuple[str, List[Tuple[str, Any]]]],
+        system_message: Optional[str] = None,
+        is_test: bool = False,
+        top_logprobs: int = 5,
+        **kwargs,
+    ) -> List[Tuple[str, str, Optional[dict]]]:
+        """Generate one response per prompt with OpenAI-schema token logprobs.
+
+        Accepts the same sampling and template options as ``batch_chat``.
+        Probabilities normalize HF's generation scores, including any sampling
+        processors, rather than the unprocessed model logits. The first EOS
+        token is included; padding after it is not. ``top_logprobs=0`` returns
+        chosen-token scores without alternatives. Failures return a mechanism
+        error and None for the logprob payload.
+        """
+        if not isinstance(top_logprobs, int) or top_logprobs < 0:
+            raise ValueError("top_logprobs must be a non-negative int")
+        batch_size = kwargs.get('batch_size', DEFAULT_LOCAL_BATCH_SIZE)
+        if not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("batch_size must be a positive int")
+        if self.device == "mps" and batch_size > 1:
+            logger.info("MPS device: reducing batch_size to 1 for stability")
+            batch_size = 1
+
+        template_options = {
+            **self.chat_template_kwargs,
+            **self._validate_chat_template_kwargs(kwargs.get("chat_template_kwargs")),
+        }
+        prepared = [self._render_prompt(c, system_message, template_options)
+                    for c in conversations]
+        gen_kwargs = self._generation_kwargs(
+            kwargs.get('temperature', self.temperature),
+            kwargs.get('top_p', self.top_p),
+            kwargs.get('max_tokens', self.max_tokens),
+        )
+        # This option belongs to the pipeline, not model.generate.
+        gen_kwargs.pop('return_full_text')
+        gen_kwargs.update(
+            output_scores=True, return_dict_in_generate=True,
+            num_beams=1, num_return_sequences=1,
+        )
+        eos_ids = self.model_instance.generation_config.eos_token_id
+        eos_ids = set(eos_ids if isinstance(eos_ids, (list, tuple)) else [eos_ids])
+        results = []
+        for start in range(0, len(prepared), batch_size):
+            batch = prepared[start:start + batch_size]
+            try:
+                inputs = self.tokenizer(
+                    [prompt for _, prompt in batch], padding=True,
+                    return_tensors="pt",
+                ).to(self.model_instance.device)
+                with self.torch.inference_mode():
+                    output = self.model_instance.generate(**inputs, **gen_kwargs)
+                # Every sequence starts after the padded prompt width, not
+                # after its individual (unpadded) prompt length.
+                generated = output.sequences[:, inputs['input_ids'].shape[1]:]
+                batch_results = []
+                for row, (conv_id, _) in enumerate(batch):
+                    token_ids = generated[row].tolist()
+                    content = []
+                    for step, token_id in enumerate(token_ids):
+                        scores = output.scores[step][row].float().log_softmax(dim=-1)
+                        values, indices = scores.topk(
+                            min(top_logprobs, scores.shape[-1]), sorted=True)
+                        content.append({
+                            "token": self.tokenizer.decode(
+                                [token_id], clean_up_tokenization_spaces=False),
+                            "logprob": scores[token_id].item(),
+                            "top_logprobs": [
+                                {
+                                    "token": self.tokenizer.decode(
+                                        [alt_id], clean_up_tokenization_spaces=False),
+                                    "logprob": value,
+                                }
+                                for alt_id, value in zip(indices.tolist(), values.tolist())
+                            ],
+                        })
+                        if token_id in eos_ids:
+                            break
+                    response_text = text_or_empty_output(
+                        self.tokenizer.decode(
+                            token_ids[:len(content)], skip_special_tokens=True,
+                            clean_up_tokenization_spaces=False),
+                        None, "", legacy_blank_only=True,
+                    )
+                    batch_results.append((conv_id, response_text, {"content": content}))
+                for row, (_, _, payload) in enumerate(batch_results):
+                    self._record_usage(
+                        inputs['attention_mask'][row].sum().item(),
+                        len(payload['content']), 0.0, is_test,
+                    )
+                results.extend(batch_results)
+            except Exception as exc:
+                logger.error(f"Generation with logprobs failed: {exc}")
+                for conv_id, _ in batch:
+                    self._record_failure(exc, is_test=is_test)
+                    results.append((conv_id, make_mechanism_error(str(exc)), None))
+        return results
+
     def batch_chat(
         self,
         conversations: List[Tuple[str, List[Tuple[str, Any]]]],

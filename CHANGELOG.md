@@ -5,6 +5,13 @@ semver: MAJOR = breaking seam change · MINOR = new capability · PATCH = fix.
 
 ## [Unreleased]
 
+**Added (MINOR):**
+
+- `LocalLMService.batch_chat_with_logprobs` returns per-token log probabilities
+  and sorted top-k alternatives from HuggingFace generation scores, with the
+  existing batch, sampling and chat-template options. Padding after EOS is
+  excluded from the payload and token usage.
+
 ## v11.0.1 — 2026-11-30 (PATCH: empty-output reads tolerate a missing finish_reason)
 
 **Fixed:**
