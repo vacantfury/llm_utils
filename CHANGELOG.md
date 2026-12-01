@@ -29,6 +29,16 @@ semver: MAJOR = breaking seam change · MINOR = new capability · PATCH = fix.
 
 **Fixed:**
 
+- **PATCH: Bedrock price corrections** (USD per million input/output tokens):
+  `BEDROCK_NOVA_PREMIER` is $2.50/$12.50; the `us.` profiles
+  `BEDROCK_CLAUDE_SONNET_5`, `BEDROCK_CLAUDE_HAIKU_4_5`, and
+  `BEDROCK_CLAUDE_OPUS_4_8` use Geo and In-region rates of $2.20/$11.00,
+  $1.10/$5.50, and $5.50/$27.50, respectively. Prices were read from the AWS
+  public price list for us-east-1 on 2026-11-30, offers `AmazonBedrock`
+  version `20261129014822` and `AmazonBedrockFoundationModels` version
+  `20261123095841`. The Claude block comment now describes prices by profile
+  route instead of claiming parity with Anthropic's direct list prices.
+
 - `SlurmClusterService` derives each request's read timeout from its final
   output budget: by default, 300 seconds for queue/prefill plus 0.1 seconds
   per token (3,576.8 seconds for 32,768 tokens). Both allowances and the
