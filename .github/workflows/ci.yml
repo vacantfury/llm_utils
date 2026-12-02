@@ -1,14 +1,28 @@
 name: keyless tests
 # This public repository cannot call the estate's private shared CI, so it follows the shared CI's test rule here:
 # a push to main runs only the tests its change reaches since the push before it (github.event.before, read with no
-# run history; pytest-impacted, the tool the shared CI uses). Only a manual run runs the whole suite: a push with no
-# usable before (a new branch, a forced history) runs no test, a failed selection fails the run and runs none, and
-# no tag starts a run (owner order 2026-11-13: no push ever runs every test). No schedule: no scheduled event runs
-# tests (owner order 2026-11-13).
+# run history; pytest-impacted, the tool the shared CI uses). A push with no usable before (a new branch, a forced
+# history) runs no test, a failed selection fails the run and runs none, and no tag starts a run (owner order
+# 2026-11-13: no push ever runs every test). No schedule: no scheduled event runs tests (owner order 2026-11-13).
+# A manual start runs the tests its `tests` input names (test files, folders or node ids) in place of the declared
+# command's own paths; a declared command that would add tests of its own refuses the names. With no input, on a branch
+# other than the default branch, it runs the tests that branch's change against the default branch reaches; on the
+# default branch it runs none. Nothing here runs every test, and no state needs such a run
+# (docs/decisions/2026-11-30-no-whole-suite.md in project_manager).
+# This workflow keeps no record of earlier failures: a failing test that no later change reaches is not run again, so
+# the run after it reads green (decided 2026-12-01, same record: the simple form, as this repository always ran).
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      tests:
+        type: string
+        default: ''
+        description: Test files, folders or node ids; empty runs a branch's reach, and nothing on the default branch
+# The title of a manual start carries its tests input, as the shared CI's callers do: the weekly cost line reads a
+# folder named there as a whole-suite run (ci_load).
+run-name: "${{ github.event_name == 'workflow_dispatch' && format('ci tests: {0}', inputs.tests) || '' }}"
 # The job runs the repository's code and its PyPI dependencies, so its token only reads, whatever the repository's
 # default token permissions are (Hephaestus's builder review 6, 2026-10-29).
 permissions:
@@ -22,13 +36,25 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # The base is the push before this one, the shared CI's rule (ci.selection_base; owner 2026-10-29): no run
-      # history is read. All zeros (a new branch, a forced history) or a commit this checkout lacks leaves no base.
+      # The base of a push is the push before this one, the shared CI's rule (ci.selection_base; owner 2026-10-29):
+      # no run history is read. All zeros (a new branch, a forced history) or a commit this checkout lacks leaves no
+      # base. The base of a manual start on a branch other than the default branch is where that branch left the
+      # default branch (their merge base); a manual start on the default branch has none.
       - name: Selection base
-        if: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+        if: ${{ github.ref_type == 'branch' }}
         env:
           PUSH_BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            if [ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ] \
+                 && base=$(git merge-base "refs/remotes/origin/$DEFAULT_BRANCH" HEAD 2>/dev/null) \
+                 && [ ${#base} -eq 40 ]; then
+              echo "SELECTION_BASE=$base" >> "$GITHUB_ENV"
+            fi
+            exit 0
+          fi
+          [ "$GITHUB_EVENT_NAME" = push ] || exit 0
           case "$PUSH_BEFORE" in
             *[!0-9a-f]*|'') ;;
             *) if [ ${#PUSH_BEFORE} -eq 40 ] && [ -n "${PUSH_BEFORE//0/}" ] \
@@ -41,12 +67,12 @@ jobs:
           version: '0.13.6'
       - run: uv sync --all-groups
       - name: Tests the change reaches
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.tests == '' }}
         run: |
           base="${SELECTION_BASE:-}"
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            echo "the whole suite runs (a manual run)"
-            uv run pytest -q
-            exit $?
+          if [ -z "$base" ] && [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "no test runs: no test is named, and only a branch off the default branch has a change to compare"
+            exit 0
           fi
           if [ -z "$base" ]; then
             echo "no test runs: this push has nothing to compare against"
@@ -62,3 +88,51 @@ jobs:
             5) echo "no test reached by the change since ${base:0:12}"; exit 0 ;;
             *) echo "selection failed (exit $code); no test ran"; exit $code ;;
           esac
+      # A manual start that names tests runs exactly those, in a step of its own, after the push's test step: that
+      # step, its environment and its place in the job stay as they were. The names are read by the runner's own
+      # Python with the standard library alone, before pytest starts: split as a shell splits words (a quoted node id
+      # may hold a blank), nothing evaluated.
+      # Each is a file or folder inside the checkout, reached through no link, with an optional node id on a file,
+      # and is handed on as the path it resolves to, so pytest opens what was checked. One bad name (an option, an
+      # argument file, a missing path, a link, a path outside the checkout) ends the step with no test run; the
+      # message gives its position, never its text, which is the starter's own.
+      - name: Named tests
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.tests != '' }}
+        env:
+          TESTS: ${{ inputs.tests }}
+          NAMED: |
+            import os, shlex, sys
+            from pathlib import Path
+            root, found = Path.cwd().resolve(), []
+            try:
+                names = shlex.split(os.environ.get('TESTS', ''))
+            except ValueError:
+                sys.exit('the tests input has an unclosed quote; no test ran')
+            for number, name in enumerate(names, 1):
+                path, sep, node = name.partition('::')
+                try:
+                    real = (root / path).resolve(strict=True)
+                    inside = real.relative_to(root).as_posix()
+                except (OSError, ValueError, RuntimeError):  # RuntimeError: a link loop, before 3.13
+                    real = inside = None
+                if (name.startswith(('-', '@')) or not path or os.path.isabs(path)
+                        or any(ord(char) < 32 for char in name)
+                        or inside is None or inside != Path(os.path.normpath(path)).as_posix()
+                        or bool(sep) != bool(node) or node and not real.is_file()):
+                    sys.exit(f'name {number} of the tests input is not a test file, folder or node id inside this '
+                             'repository, reached through no link; no test ran')
+                found.append(f'{real}{sep}{node}')
+            print('\n'.join(found))
+        run: |
+          python3 -I -c "$NAMED" > "$RUNNER_TEMP/named-tests"
+          targets=()
+          while IFS= read -r target; do
+            if [ -n "$target" ]; then targets+=("$target"); fi
+          done < "$RUNNER_TEMP/named-tests"
+          if [ ${#targets[@]} -eq 0 ]; then
+            echo "no test runs: the tests input holds no name"
+            exit 0
+          fi
+          echo "the tests this manual start names: ${#targets[@]}"
+          # After `--` pytest reads every word as a test, never as an option or an option's value.
+          uv run pytest -q -- "${targets[@]}"
