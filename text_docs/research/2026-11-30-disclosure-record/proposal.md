@@ -1,7 +1,9 @@
 # Disclosure record per provider call: design proposal (llm_utils t27)
 
-Date: 2026-11-30. Status: proposal for the owner's review, revised the same day after a code review (section 15).
-Nothing is built: no code, config or test change.
+Date: 2026-11-30. Status: proposal for the owner's review, revised the same day after a code review (section 15),
+extended 2026-12-04 (section 2's note on the personal-data gate built since, sections 16 to 18: the settled choices
+and rejected alternatives, recording failure in one place, the split with the call ledger's paired task). It waits
+for the owner's read. Nothing is built: no code, config or test change.
 Home: this repo's AGENTS.md names no home for dated design proposals, so this file sits where the brief placed it.
 Consumers that pair with this design are described by role here; which projects they are, their task records, the
 caller census and the cross-repo citations stay in this repo's gitignored `text_docs/private/`.
@@ -60,6 +62,27 @@ before any line was written.
 - Batches have several physical sends per logical operation: OpenAI uploads a file, then creates a batch
   (`openai_service.py:315`, `:320`); Claude and Google send every item inline in one create call
   (`claude_service.py:263`, `google_service.py:246`). Usage is recorded per harvested item (`openai_service.py:401`).
+
+**Since this section was written (read 2026-12-04).** Line numbers above are as of 2026-11-30 and have drifted: in
+`base_llm_service.py` today `_spend_guard` is at line 498, `_SPEND_GUARDED` at 620, `_record_usage` at 693,
+`_record_failure` at 743, and the rate-limit retry loops at 988 and 1017. Work landed the same day after this text
+(t66, commits cbd6f58 and 9a55fae) built a per-call personal-data gate inside `_spend_guard`:
+- A guarded entry point takes `personal_data=`; a nested call inherits the outer declaration through a context
+  variable (`personal_data_declared`, `base_llm_service.py:420`).
+- A declared-personal request is admitted only when the service resolves where it would actually go
+  (`_resolved_destination`, overridden by the OpenAI-family, Claude, Google, Bedrock, SLURM, local and TypeSafe
+  services; the base resolves nothing) and that destination is the row's registered endpoint under `us` or `self`
+  (`require_personal_data_destination`, `:439`; `PERSONAL_DATA_JURISDICTIONS`, `:412`). Otherwise it raises
+  `RetentionPolicyError`, and nothing is sent.
+- The PRC gate also judges the service class's own `PROVIDER` (`_Transport`, `:372`), and a row from another provider
+  is refused at build (`require_row_provider`).
+
+What that gate does not do, and this design still adds: omission still means "not personal" (the guard reads
+`personal_data` with default `False`); a refusal raises and writes nothing; the check is per logical call at
+admission, not per physical send, so SDK resends and redirect hops are unseen; Claude's and Google's `chat` still call
+their realtime path directly and pass neither gate (`claude_service.py:371`). The build reuses `_resolved_destination`
+as rule 2's admission-time resolver instead of writing a second one, and treats `personal_data=True` as the call-level
+declaration of class `personal` (section 7).
 
 ## 3. Survey of existing tools (from memory; no source opened, all unverified)
 
@@ -144,9 +167,11 @@ path the deployment provisions before any writer ships (question 6). The intent 
 file lock, checked for a short write, and completed before the send starts (question 4 covers whether it is also
 flushed to disk). A short write or a crash mid-line can leave half a line at the end of the file: before each
 append, under the same lock, the writer checks that the file ends with a newline and closes an incomplete last line
-with one, so the next line stays readable and the reader reports the broken line as one unreadable record. If the intent write fails, the send does not happen: the operation raises a local
-`RecordingUnavailable` error and prints one stderr line, and no record of that refusal can reach the same store. An
-outcome write that fails prints one stderr line and the call's result stands; its intent then reads as unknown. A
+with one, so the next line stays readable and the reader reports the broken line as one unreadable record. If the
+intent write fails, a send to any destination other than an established self destination does not happen: the
+operation raises a local `RecordingUnavailable` error and prints one stderr line, and no record of that refusal can
+reach the same store (section 17 has every failure case). An outcome write that fails prints one stderr line and the
+call's result stands; its intent then reads as unknown. A
 consumer may add sinks with `add_disclosure_sink(fn)`; sinks are extra and can never replace the store. No usage
 hook or usage callback touches this channel, so no hook can make a send unrecorded.
 
@@ -197,7 +222,8 @@ stops an SDK from retrying a policy refusal as if it were a network fault.
    `residency` for a processor outside the US). TypeSafe's existing personal-data check is the same
    rule on that route and stays. A declared `residency_need` must contain every processor's jurisdiction; an
    `unknown` processor fails it (`residency`).
-8. **Recording.** The intent write must succeed (section 5); otherwise `RecordingUnavailable`, nothing sent.
+8. **Recording.** The intent write must succeed (section 5); otherwise `RecordingUnavailable`, nothing sent. An
+   established self destination proceeds with one stderr line instead (section 17).
 9. **Spend** is admitted once per logical operation, at admission (today's `_spend.admit`, `spend_cap` on refusal),
    never per send.
 10. **Send**, then write the outcome.
@@ -454,3 +480,83 @@ asked for these changes, all made in this text:
   (section 8); `fallback` is a class source, and an intent carries class and source when it has no operation or
   differs from it (sections 5 and 8); a standalone refusal may carry `entry_point` (section 5); the overview's
   guarantee is scoped to observed transports under enforcement (section 4).
+
+## 16. Settled choices and rejected alternatives (one line each)
+
+Each line is a choice the design makes, its reason, and what it rejects.
+
+- **Per-call runtime records, not static edge declarations.** A declaration says what may flow, a record says what
+  did. Rejected: declaring each edge ("this repo may call that route") once in config, which the earlier
+  cross-examination of this question settled against.
+- **One record per physical send, not per logical call.** A retry or SDK resend discloses the body again. Rejected: one
+  row per call with a retry count, the LiteLLM and usage-ledger grain, which hides resends to another hop.
+- **Intent before the send, outcome after.** A crash after the body left still leaves a line. Rejected: one row after
+  the call ends, which is lost on a crash and misses a reset mid-upload.
+- **No content, no content hash.** A short personal text can be confirmed by hashing guesses. Rejected: hashing
+  prompts for deduplication or audit matching.
+- **Wrap the transport invocation.** It sees SDK resends, redirect hops and stream failures. Rejected: HTTP event hooks,
+  whose response half never fires on a reset upload, and recording in the service loop, which cannot see SDK resends.
+- **Its own channel, beside the usage hook and callback.** The usage hook replaces the callback, so a hook could
+  silence it. Rejected: extending the usage record into the disclosure record.
+- **The store lives in llm_utils, not in the call ledger.** The package never imports a consumer (4ca31bf removed that
+  import). The ledger's writer rule is "recording never breaks the caller", which is the opposite of a fail-closed
+  disclosure rule. Rejected: writing disclosure rows into the consumer's ledger.
+- **The ledger joins by `call_id`, it does not copy fields.** One authoritative copy per attempt, at the attempt
+  grain. Rejected: ledger columns for host, jurisdiction, class, bytes, outcome and retry identity (question 3).
+- **The caller declares the class.** Only the caller knows what the payload is. Rejected: a payload classifier in the
+  transport, which guesses and must read content.
+- **An undeclared class counts as `personal`.** The rule then holds without anyone remembering it. Rejected: options
+  B, C and D in section 7's table.
+- **An unknown destination counts as possibly PRC.** Unknown hosts include mainland ones. Rejected: treating an
+  unregistered host as US.
+- **The PRC opt-in stays per process, and the class is decided per payload.** A process switch cannot know each
+  payload. Rejected: letting the opt-in imply `public` (option D).
+- **Established self passes every class.** Data on the owner's own hardware, at its declared placement, leaves no
+  jurisdiction. Rejected: trusting any URL a server manager returns as self.
+- **Spend is admitted once per logical operation.** A resend is not a new purchase decision. Rejected: a spend
+  reservation per send, which double-counts retries.
+- **No third-party tool.** The surveyed tools record no jurisdiction or class, lean toward content, and two add a
+  destination (section 3). Rejected: adopting any of them as a dependency.
+- **Readers first, enforcement last.** Observe mode shows who would be refused before anyone is. Rejected: one release
+  that adds writers and refusals together.
+
+## 17. When recording itself fails (every case in one place)
+
+The disclosure store fails closed for sends that leave the machine and open for everything else, because a send with
+no line is the one thing this design exists to prevent.
+
+| failure | enforcement mode | observe mode |
+|---|---|---|
+| intent write fails (store missing, unwritable, disk full, lock timeout, short write), send to a non-self destination | refused before any I/O: `RecordingUnavailable`, one stderr line, nothing sent | one stderr line, the send proceeds |
+| intent write fails, send to an established self destination (in-process model, declared self endpoint) | the send proceeds, one stderr line: nothing leaves the owner's hardware | the same |
+| outcome write fails | the result stands, one stderr line; the reader shows the intent as an attempt with unknown outcome and bytes | the same |
+| refusal line cannot be written | the refusal still raises; one stderr line names the rule; a store that refuses its own refusal line also refuses every non-self send (the first row) | the same |
+| op or link line cannot be written | an operation to a non-self destination is refused before any send, because its sends' intents go to the same store and would fail too; a `link` failure after the provider accepted a batch keeps the provider batch id in the stderr line, and the harvest's op line carries it again | one stderr line, the operation proceeds |
+| an added sink (`add_disclosure_sink`) raises | ignored after one stderr line per process; sinks are extra and never gate a send | the same |
+| a power loss | a completed write can lose the last lines; the unmatched-intent rule cannot show those (question 4) | the same |
+| the reader meets a broken line or an unreadable store | the broken line is one unreadable record; an unreadable store is a warning naming the machine, never an empty result | the same |
+
+The call ledger's own failure is a different matter: a missing ledger row loses cost and attribution, never a
+disclosure, so the ledger keeps its rule that recording never breaks the caller (section 18).
+
+## 18. The split with the call ledger's paired task
+
+The paired ledger task (in the call ledger owner's repo; its number is in the private consumer record) was written
+before this design. It asked for disclosure fields as new ledger columns, in the ledger's schema, its status surface
+and its public call reader, and for the behavior when recording fails. With the join recommended in question 3, that
+task becomes smaller. The ledger owner's own redesign already keeps the call ledger for usage and cost and moves each
+agent call's outcome elsewhere, so a disclosure copy in the ledger would cut across it.
+
+| work | owner | notes |
+|---|---|---|
+| record schema, the per-machine store writer, `llm_utils.disclosure.read`, recording transports, the admission wrapper, the decision rules, refusal lines, recording-failure behavior (section 17) | llm_utils | sections 5 to 9 and 11 |
+| `call_id` on the usage record handed to the usage hook and callback | llm_utils | additive; an older ledger drops it unseen, because its usage adapter selects named fields |
+| `call_id` as one new call-ledger field, accepted by the ledger's row builder (which refuses unknown fields today) and selected by its usage adapter | the ledger's owner | the only schema change; ships before or with llm_utils' writers (section 11 step 2) |
+| the ledger's public call reader and status surface show disclosure facts by joining the store through `llm_utils.disclosure.read` on `call_id`: attempts with no usage row, refusals that stand alone, and a machine whose store it cannot read (as a warning) | the ledger's owner | its reader already returns warnings; it reads the store only through llm_utils' reader, never by parsing the file |
+| the ledger's own recording-failure behavior | the ledger's owner | unchanged: recording never breaks the caller, because the disclosure guarantee lives in the store |
+| provisioning and declaring each machine's store path, self endpoints and account facts | the deployment (device layer and data declaration) | questions 6 and 9 |
+| the joined estate check across this store and the other boundaries' records | the owner's audit layer | section 10 |
+
+If the owner chooses to copy fields into the ledger (question 3 answered "copy"), the second and third rows grow to
+the field families of section 10's table, and the ledger must say which copy wins when they disagree; this design
+recommends against it.
