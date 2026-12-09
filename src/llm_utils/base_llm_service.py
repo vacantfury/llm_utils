@@ -618,7 +618,8 @@ class BaseLLMService(ABC):
     #   hook(model, input_tokens, output_tokens, cost_usd, is_test=..., label=...)
     # A FAILED call (error or timeout, final outcome after retries) goes
     # through the twin choke point `_record_failure`, which calls the hook with
-    # zero tokens, zero cost, and two more keywords, status= ("error" |
+    # zero tokens, zero cost (None for both when the call was billed but its
+    # usage is unreadable), and two more keywords, status= ("error" |
     # "timeout") and error_class= (the exception class name) — but only when
     # the hook declares those keywords (or **kwargs); an older hook is never
     # called for a failure.
@@ -760,11 +761,15 @@ class BaseLLMService(ABC):
         *,
         status: Optional[str] = None,
         is_test: bool = False,
+        cost_unknown: bool = False,
     ) -> None:
         """Record ONE failed call: the final outcome of a request that produced
         no model output (after any retries; a retry that later succeeds records
         only its success). The twin of `_record_usage`: zero tokens, zero cost,
         no change to the in-memory UsageStats (they count completed calls).
+        ``cost_unknown`` marks a call that was answered and billed but whose
+        usage cannot be read (an SDK parser raised without it): its tokens and
+        cost are recorded as None, never zero.
 
         ``error`` is the exception (its class name becomes the error class and
         a timeout class sets status "timeout"), or an error-class string for
@@ -780,6 +785,7 @@ class BaseLLMService(ABC):
             status = status or _usage_callback.STATUS_ERROR
         except Exception:  # noqa: BLE001 — accounting never kills a call
             return
+        tokens, cost = (None, None) if cost_unknown else (0, 0.0)
         hook = BaseLLMService._usage_hook
         if hook is not None:
             try:
@@ -790,7 +796,7 @@ class BaseLLMService(ABC):
                 return
             try:
                 hook(
-                    getattr(self, "model", None), 0, 0, 0.0,
+                    getattr(self, "model", None), tokens, tokens, cost,
                     is_test=is_test, label=self.usage_label,
                     status=status, error_class=error_class,
                 )
@@ -802,7 +808,7 @@ class BaseLLMService(ABC):
                         f"({str(e)[:90]}) — failed-call rows may be missing "
                         f"this process")
         else:
-            _usage_callback.report(self, 0, 0, 0.0, is_test=is_test,
+            _usage_callback.report(self, tokens, tokens, cost, is_test=is_test,
                                    label=self.usage_label, status=status,
                                    error_class=error_class)
 

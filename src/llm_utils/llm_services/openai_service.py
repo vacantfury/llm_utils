@@ -17,7 +17,10 @@ import os
 import time
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from openai import AsyncOpenAI, OpenAI
+import pydantic
+from openai import (
+    AsyncOpenAI, ContentFilterFinishReasonError, LengthFinishReasonError, OpenAI,
+)
 
 from ..base_llm_service import (
     BaseLLMService, _backoff_seconds, is_account_fatal_error, is_rate_limit_error,
@@ -631,7 +634,21 @@ class OpenAIService(BaseLLMService):
                 label=f"{self.SERVICE_NAME} completions.parse ({self.model.model_id})",
             ))
         except Exception as e:
-            self._record_failure(e, is_test=is_test)
+            # The SDK's parser raises these after a billed reply arrived. Only a
+            # length cut carries the completion, so its usage is recorded like a
+            # success; a content filter stop or a schema validation error carries
+            # no usage, so the failure is recorded with its cost unknown.
+            usage = (getattr(e.completion, "usage", None)
+                     if isinstance(e, LengthFinishReasonError) else None)
+            if usage is not None:
+                in_tok = usage.prompt_tokens or 0
+                out_tok = usage.completion_tokens or 0
+                self._record_usage(in_tok, out_tok, self._call_cost(in_tok, out_tok), is_test,
+                                   status=STATUS_ERROR, error_class=type(e).__name__)
+            else:
+                self._record_failure(e, is_test=is_test, cost_unknown=isinstance(
+                    e, (LengthFinishReasonError, ContentFilterFinishReasonError,
+                        pydantic.ValidationError)))
             self._raise_if_account_fatal(e)
             self._check_fatal_error(e, self.model.model_id)
             raise

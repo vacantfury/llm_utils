@@ -16,6 +16,7 @@ import contextvars
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+import pydantic
 from anthropic import Anthropic
 
 from ..base_llm_service import (
@@ -482,7 +483,12 @@ class ClaudeService(BaseLLMService):
                 label=f"Anthropic messages.parse ({self.model.model_id})",
             )
         except Exception as e:
-            self._record_failure(e, is_test=is_test)
+            # The SDK validates the reply text inside messages.parse: a refusal
+            # or a max_tokens cut raises pydantic's ValidationError after a
+            # billed reply arrived, and it carries no usage, so the failure is
+            # recorded with its cost unknown.
+            self._record_failure(e, is_test=is_test, cost_unknown=isinstance(
+                e, pydantic.ValidationError))
             self._raise_if_account_fatal(e)
             self._check_fatal_error(e, self.model.model_id)
             raise
