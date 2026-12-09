@@ -61,7 +61,9 @@ class TestCollectResults:
         ) / 1_000_000 * service.BATCH_COST_DISCOUNT
         assert service.total_usage.cost == pytest.approx(expected)
         assert service.total_usage.inference_count == 1
-        assert deleted  # cleanup ran
+        assert deleted == []  # collection keeps the files until cleanup is requested
+        service._collect_results(_batch(), is_test=False, cleanup=True)
+        assert deleted == [("in-1", "out-1", None)]
 
     def test_item_error_becomes_mechanism_error(self, monkeypatch, service):
         entry = {"custom_id": "b",

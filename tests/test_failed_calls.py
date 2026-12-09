@@ -381,14 +381,18 @@ def _raises(exc):
 
 
 class TestOneRowPerOutcome:
-    def test_openai_billed_response_without_choices_is_one_ok_row(self, rows):
+    def test_openai_billed_response_without_choices_is_one_error_row(self, rows):
         svc = OpenAIService(LLMModel.GPT_5_NANO, max_retries=0, **KEY)
         empty = SimpleNamespace(choices=[], usage=SimpleNamespace(
             prompt_tokens=10, completion_tokens=5))
         _openai_scripted(svc, empty)
         assert is_mechanism_error(svc.chat("hi"))
-        assert [r["status"] for r in rows] == ["ok"]
+        assert [r["status"] for r in rows] == ["error"]
+        assert rows[0]["error_class"] == "malformed_response"
+        assert rows[0]["input_tokens"] == 10
         assert rows[0]["output_tokens"] == 5
+        expected = (10 * svc.model.input_price + 5 * svc.model.output_price) / 1_000_000
+        assert rows[0]["cost_usd"] == pytest.approx(expected)
 
     def test_bedrock_billed_response_with_bad_body_is_one_ok_row(self, rows):
         svc = _bare_bedrock(max_retries=0)

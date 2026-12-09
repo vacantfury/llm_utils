@@ -112,6 +112,7 @@ class TestGoogleCollect:
     def test_success_records_batch_price_including_thoughts(self):
         svc = GoogleService(LLMModel.GEMINI_2_5_FLASH, **KEY)
         job = _g_job([SimpleNamespace(
+            metadata={"llm_utils_item_id": "a"},
             response=_g_resp("ALPHA", 100, 200, thoughts=50), error=None)])
         results = svc._collect_results(job, ["a"], is_test=False)
         assert results == [("a", "ALPHA")]
@@ -122,7 +123,8 @@ class TestGoogleCollect:
 
     def test_missing_tail_becomes_mechanism_error(self):
         svc = GoogleService(LLMModel.GEMINI_2_5_FLASH, **KEY)
-        job = _g_job([SimpleNamespace(response=_g_resp("ALPHA"), error=None)])
+        job = _g_job([SimpleNamespace(metadata={"llm_utils_item_id": "a"},
+                                      response=_g_resp("ALPHA"), error=None)])
         results = svc._collect_results(job, ["a", "b"], is_test=False)
         assert results[0] == ("a", "ALPHA")
         assert results[1][0] == "b"
@@ -141,7 +143,7 @@ class TestGoogleCollect:
 
     def test_item_error_detail_included(self):
         svc = GoogleService(LLMModel.GEMINI_2_5_FLASH, **KEY)
-        job = _g_job([SimpleNamespace(response=None,
+        job = _g_job([SimpleNamespace(metadata={"llm_utils_item_id": "a"}, response=None,
                                       error={"code": 13, "message": "boom"})])
         results = svc._collect_results(job, ["a"], is_test=False)
         assert is_mechanism_error(results[0][1])

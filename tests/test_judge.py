@@ -195,7 +195,7 @@ class TestLLMBackend:
                                                     "unknown": 0.5}
 
     def test_level_names_are_accepted_as_keys(self):
-        reply = {**REPLY, "urgency": {"not urgent": 1, "very urgent": 1}}
+        reply = {**REPLY, "urgency": {"not urgent": 0.5, "very urgent": 0.5}}
         e = LLMBackend(lambda p: json.dumps(reply), name="m").evaluate("x", qset())
         assert e.answers["urgency"].score == pytest.approx(1.0)
 

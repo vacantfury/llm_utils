@@ -63,6 +63,7 @@ class TestConfigCheck:
 
     def test_usable_routes_filters(self, monkeypatch):
         monkeypatch.setenv("ZAI_API_KEY", "k")
+        monkeypatch.setenv("LLM_UTILS_ALLOW_PRC_ENDPOINTS", "1")
         monkeypatch.setattr(routes_mod, "_bedrock_credentials", lambda: (False, "none"))
         assert usable_routes("glm-5") == (LLMModel.GLM_5,)
         assert len(route_statuses("glm-5")) == 3
@@ -193,6 +194,7 @@ class TestProbe:
 
     def test_probe_hits_the_model_listing_with_the_key(self, http, monkeypatch):
         monkeypatch.setenv("DEEPSEEK_API_KEY", "k")
+        monkeypatch.setenv("LLM_UTILS_ALLOW_PRC_ENDPOINTS", "1")
         s = route_status(LLMModel.DEEPSEEK_V4_FLASH, probe=True)
         assert s.usable and s.probed
         url, headers, timeout = http.calls[0]
@@ -253,6 +255,7 @@ class TestProbe:
 
     def test_resolver_usable_form(self, http, monkeypatch):
         monkeypatch.setenv("ZAI_API_KEY", "k")
+        monkeypatch.setenv("LLM_UTILS_ALLOW_PRC_ENDPOINTS", "1")
         monkeypatch.setattr(routes_mod, "_bedrock_credentials", lambda: (False, "none"))
         assert RegistryRouteResolver().usable_routes_for("glm-5", probe=True) == {"zai"}
 
