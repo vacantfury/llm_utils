@@ -135,8 +135,17 @@ class GoogleService(BaseLLMService):
         actual = getattr(getattr(api_client, "_http_options", None), "base_url", None)
         if not same_endpoint(actual, _GEMINI_API_URL):
             return None, f"client base URL {actual!r} is not the registered {_GEMINI_API_URL!r}"
-        if "http_options" in self.api_params:
-            return None, "api_params http_options can move the request"
+        for params in (self.api_params, call_kwargs.get("api_params")):
+            if params is None:
+                continue
+            scopes = (params, params.get("config")) if isinstance(params, dict) else (params,)
+            for scope in scopes:
+                # GenerateContentConfig accepts field names and camel-case aliases.
+                if ((isinstance(scope, dict)
+                     and any(key in scope for key in ("http_options", "httpOptions")))
+                        or (isinstance(scope, genai.types.GenerateContentConfig)
+                            and scope.http_options is not None)):
+                    return None, "api_params http_options can move the request"
         return "us", f"registered endpoint {_GEMINI_API_URL}"
 
     def _output_budget(self, max_tokens: int) -> int:

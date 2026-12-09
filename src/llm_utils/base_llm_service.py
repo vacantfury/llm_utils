@@ -495,6 +495,18 @@ def require_unique_ids(conversations: Any) -> None:
         seen.add(cid)
 
 
+def _require_non_streaming(*param_dicts: Any) -> None:
+    """Whole-response entry points cannot consume or account for a stream."""
+    for params in param_dicts:
+        if not isinstance(params, dict):
+            continue
+        for scope in (params, params.get("extra_body")):
+            if isinstance(scope, dict) and scope.get("stream"):
+                raise ValueError(
+                    "stream=True is unsupported: whole-response calls cannot "
+                    "consume or account for streaming responses. Nothing was sent.")
+
+
 def _spend_guard(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
     """Wrap one paid entry point with the mainland-endpoint opt-in
     (``llm_utils.prc_endpoint_policy``) and the run spend cap (``llm_utils.spend``).
@@ -514,6 +526,8 @@ def _spend_guard(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
     def wrapper(self, *args, **kwargs):
         require_prc_allowed(getattr(self, "model", None))   # mainland endpoints are opt-in per process
         require_prc_allowed(_Transport(type(self)))          # ... judged by where this class sends, too
+        if name in ("chat", "batch_chat", "batch_chat_with_logprobs", "chat_structured"):
+            _require_non_streaming(getattr(self, "api_params", None), kwargs.get("api_params"))
         declared = (kwargs.get("personal_data") if takes_personal
                     else kwargs.pop("personal_data", False))
         # Any truthy declaration counts (a text "false" fails closed), and a

@@ -223,9 +223,14 @@ class OpenAIService(BaseLLMService):
         max_tokens: int,
         is_test: bool,
         extra: Optional[Dict[str, Any]] = None,
+        stop: Optional[asyncio.Event] = None,
     ) -> str:
         async with sem:
             for attempt in range(self.max_retries + 1):
+                # A sibling failed fatally. Queued items and pending retries
+                # must not dispatch; requests already sent finish accounting.
+                if stop is not None and stop.is_set():
+                    return ""
                 try:
                     params = self._build_api_params(messages, temperature, max_tokens, extra)
                     response = await asyncio.wait_for(
@@ -239,13 +244,17 @@ class OpenAIService(BaseLLMService):
                     # below. Excluded BEFORE the rate-limit branch because
                     # OpenAI returns `insufficient_quota` as a 429.
                     if (not is_account_fatal_error(e) and is_rate_limit_error(e)
-                            and attempt < self.max_retries):
+                            and attempt < self.max_retries
+                            and (stop is None or not stop.is_set())):
                         wait = _backoff_seconds(attempt)
                         logger.warning(
                             f"Rate limit hit, retry {attempt + 1}/{self.max_retries} "
                             f"in {wait:.1f}s"
                         )
                         await asyncio.sleep(wait)
+                        if stop is not None and stop.is_set():
+                            self._record_failure(e, is_test=is_test)
+                            return make_mechanism_error(err)
                         continue
                     # Final outcome: this call failed (one ledger row), then
                     # abort (account-fatal / 404) or return a mechanism error.
@@ -560,11 +569,26 @@ class OpenAIService(BaseLLMService):
 
         async def _run() -> List[str]:
             sem = asyncio.Semaphore(self.max_concurrency)
-            tasks = [
-                self._one_call(sem, msgs, temperature, max_tokens, is_test, extra)
-                for _, msgs in prepared
-            ]
-            return await asyncio.gather(*tasks)
+            stop = asyncio.Event()
+            first_error: Optional[Exception] = None
+
+            async def _call(msgs) -> str:
+                nonlocal first_error
+                try:
+                    return await self._one_call(
+                        sem, msgs, temperature, max_tokens, is_test, extra, stop)
+                except Exception as exc:
+                    # Set this before another semaphore waiter can dispatch.
+                    # Keep the first raised error, including its type and cause.
+                    if first_error is None:
+                        first_error = exc
+                    stop.set()
+                    return ""
+
+            responses = await asyncio.gather(*(_call(msgs) for _, msgs in prepared))
+            if first_error is not None:
+                raise first_error
+            return responses
 
         responses = asyncio.run(_run())
         return [(cid, resp) for (cid, _), resp in zip(prepared, responses)]
